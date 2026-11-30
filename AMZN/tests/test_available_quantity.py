@@ -18,6 +18,8 @@ from common.translations import translate_record_fields
 
 FIELD = "available_quantity_for_purchase"
 RAW = "Nur noch 2 auf Lager (mehr ist unterwegs)."
+TRANSLATED = "Only 2 left in stock (more on the way)."
+MONTHLY_PURCHASES = "50+ gekauft Mal im letzten Monat"
 
 
 def card_html(message: str = RAW) -> str:
@@ -83,7 +85,8 @@ class AvailableQuantityTests(unittest.TestCase):
         row = parsers.parse_listing_html(card_html(), page=1, sort="main")[0]
         self.assertEqual(row[FIELD], RAW)
         self.assertEqual(row["inventory_status"], "Only 2 left in stock")
-        self.assertEqual(translate_record_fields({FIELD: RAW})[FIELD], RAW)
+        self.assertEqual(translate_record_fields({FIELD: RAW})[FIELD], TRANSLATED)
+        self.assertEqual(translate_record_fields({FIELD: TRANSLATED})[FIELD], TRANSLATED)
 
     def test_absent_quantity_and_bsr_are_null(self):
         for message, sort in (("Auf Lager", "main"), ("", "main"), (RAW, "bsr")):
@@ -96,12 +99,20 @@ class AvailableQuantityTests(unittest.TestCase):
                 with self.subTest(product=product, value=main_value):
                     row = merge_insert.make_row(
                         SimpleNamespace(PRODUCT=product),
-                        {"asin": "B0D3M3X7KN", FIELD: main_value},
+                        {"asin": "B0D3M3X7KN", FIELD: main_value, "sku_popularity": "Amazons Tipp"},
                         {FIELD: "Nur noch 99 auf Lager"},
-                        {FIELD: "Nur noch 88 auf Lager", "inventory_status": "Auf Lager"},
+                        {
+                            FIELD: "Nur noch 88 auf Lager",
+                            "inventory_status": "Versandbereit in 3–5 Tagen",
+                            "discount_type": "Top Black Friday Angebot",
+                            "number_of_units_purchased_past_month": MONTHLY_PURCHASES,
+                        },
                     )
-                    self.assertEqual(row[FIELD], RAW if main_value == RAW else None)
-                    self.assertEqual(row["inventory_status"], "In Stock")
+                    self.assertEqual(row[FIELD], TRANSLATED if main_value == RAW else None)
+                    self.assertEqual(row["inventory_status"], "Ready to ship in 3 to 5 days")
+                    self.assertEqual(row["discount_type"], "Top Black Friday Deal")
+                    self.assertEqual(row["sku_popularity"], "Amazon's Choice")
+                    self.assertEqual(row["number_of_units_purchased_past_month"], MONTHLY_PURCHASES)
                     self.assertEqual(merge_insert._db_value(row[FIELD], FIELD), row[FIELD])
 
     def test_bsr_or_detail_only_never_supply_main_quantity(self):
@@ -113,15 +124,21 @@ class AvailableQuantityTests(unittest.TestCase):
                 )
                 self.assertIsNone(row[FIELD])
 
-    def test_full_output_preserves_main_quantity_and_null_without_main(self):
+    def test_full_output_translates_main_quantity_and_keeps_null_without_main(self):
         for product in ("TV", "REF"):
-            for rank, value, expected in ((1, RAW, RAW), (1, None, None), (None, RAW, None)):
+            for rank, value, expected in ((1, RAW, TRANSLATED), (1, None, None), (None, RAW, None)):
                 with self.subTest(product=product, rank=rank, value=value):
                     with (
                         patch.object(full_output, "category_output_root", return_value=Path("unused")),
                         patch.object(full_output, "read_csv", side_effect=[
-                            [{"asin": "B0D3M3X7KN", "main_rank": rank, FIELD: value}],
-                            [{"asin": "B0D3M3X7KN", FIELD: RAW, "inventory_status": "Auf Lager"}],
+                            [{"asin": "B0D3M3X7KN", "main_rank": rank, FIELD: value, "sku_popularity": "Amazons Tipp"}],
+                            [{
+                                "asin": "B0D3M3X7KN",
+                                FIELD: RAW,
+                                "inventory_status": "Dieser Artikel erscheint am January 9th 2028.",
+                                "discount_type": "Angebot stark nachgefragt",
+                                "number_of_units_purchased_past_month": MONTHLY_PURCHASES,
+                            }],
                         ]),
                         patch.object(full_output, "run_meta", return_value={"batch_id": "test"}),
                         patch.object(full_output, "write_csv") as output,
@@ -130,7 +147,10 @@ class AvailableQuantityTests(unittest.TestCase):
                         full_output.run(SimpleNamespace(PRODUCT=product))
                     row = output.call_args.args[1][0]
                     self.assertEqual(row[FIELD], expected)
-                    self.assertEqual(row["inventory_status"], "In Stock")
+                    self.assertEqual(row["inventory_status"], "This item will be released on January 9, 2028.")
+                    self.assertEqual(row["discount_type"], "High-Demand Deal")
+                    self.assertEqual(row["sku_popularity"], "Amazon's Choice")
+                    self.assertEqual(row["number_of_units_purchased_past_month"], MONTHLY_PURCHASES)
                     self.assertIn(FIELD, output.call_args.args[2])
 
 

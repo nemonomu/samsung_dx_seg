@@ -9,7 +9,9 @@ from common.ref_type_policy import apply_ref_type_policy, is_excluded_ref_type
 _EURO = chr(8364)
 
 TRANSLATED_FIELDS = {
+    "available_quantity_for_purchase",
     "discount_type",
+    "sku_popularity",
     "sku_status",
     "delivery_availability",
     "fastest_delivery",
@@ -28,6 +30,8 @@ _DISCOUNT_TYPE_EXACT = {
     "black friday deal": "Black Friday Deal",
     "black-friday-angebot": "Black Friday Deal",
     "black friday angebot": "Black Friday Deal",
+    "top black friday angebot": "Top Black Friday Deal",
+    "angebot stark nachgefragt": "High-Demand Deal",
     "angebot des tages": "Deal of the Day",
     "deal des tages": "Deal of the Day",
     "blitzangebot": "Lightning Deal",
@@ -80,6 +84,17 @@ _MONTHS = {
     "november": "November",
     "dezember": "December",
 }
+
+_READY_TO_SHIP_RE = re.compile(
+    r"\bversandbereit\s+in\s+(\d+)(?:\s*(?:[-–—]|\bbis\b)\s*(\d+))?\s+tag(?:e|en)?\b",
+    re.IGNORECASE,
+)
+_RELEASE_DATE_RE = re.compile(
+    rf"\bdieser\s+artikel\s+erscheint\s+am\s+"
+    rf"({'|'.join(dict.fromkeys(_MONTHS.values()))})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b"
+    rf"(?:,?\s+(\d{{4}})\b)?",
+    re.IGNORECASE,
+)
 
 _PHRASES = [
     (r"\bbefristetes\s+angebot\b", "Limited Time Offer"),
@@ -290,6 +305,26 @@ def _translate_common(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
+def _translate_inventory_status(text: str) -> str:
+    def ready_to_ship(match: re.Match[str]) -> str:
+        start, end = match.groups()
+        if end is not None:
+            return f"Ready to ship in {start} to {end} days"
+        unit = "day" if int(start) == 1 else "days"
+        return f"Ready to ship in {start} {unit}"
+
+    def release_date(match: re.Match[str]) -> str:
+        month, day, year = match.groups()
+        date = f"{month.capitalize()} {int(day)}"
+        if year is not None:
+            date = f"{date}, {year}"
+        return f"This item will be released on {date}"
+
+    text = _translate_common(text)
+    text = _READY_TO_SHIP_RE.sub(ready_to_ship, text)
+    return _RELEASE_DATE_RE.sub(release_date, text)
+
+
 def classify_ref_refrigerator_type(value: Any, *, allow_weak_fact: bool = False) -> tuple[str, str | None]:
     """Return (valid|excluded|unknown, normalized refrigerator form)."""
     text = _clean(value)
@@ -359,13 +394,14 @@ def translate_field(field: str, value: Any) -> str | None:
     if field == "discount_type":
         return normalize_discount_type(text)
     if field == "sku_popularity":
-        normalized = re.sub(r"\s+", " ", text).strip()
-        folded = normalized.casefold()
+        folded = text.casefold()
         if "bestseller" in folded or "best seller" in folded:
             return "Bestseller"
         if "amazons tipp" in folded or "amazon's choice" in folded or "amazon\u2019s choice" in folded:
             return "Amazon's Choice"
-        return _translate_common(normalized)
+        return _translate_common(text)
+    if field == "inventory_status":
+        return _translate_inventory_status(text)
     if field == "screen_size":
         match = re.search(r"(\d+(?:[,.]\d+)?)\s*(?:zoll|inch(?:es)?|[\"\u201d])", text, flags=re.IGNORECASE)
         if match:

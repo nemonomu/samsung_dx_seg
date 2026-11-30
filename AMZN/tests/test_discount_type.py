@@ -35,12 +35,15 @@ class DiscountTypePolicyTests(unittest.TestCase):
             ("Black Friday Big Deal", "Black Friday Big Deal"),
             ("Black Friday deal", "Black Friday Deal"),
             ("Black-Friday-Angebot", "Black Friday Deal"),
+            ("Top Black Friday Angebot", "Top Black Friday Deal"),
+            ("Angebot stark nachgefragt", "High-Demand Deal"),
             ("Angebot des Tages", "Deal of the Day"),
             ("Blitzangebot", "Lightning Deal"),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(normalize_discount_type(raw), expected)
                 self.assertEqual(translate_field("discount_type", raw), expected)
+                self.assertEqual(normalize_discount_type(expected), expected)
 
     def test_safe_new_deal_labels_are_preserved_and_idempotent(self) -> None:
         for raw, expected in (
