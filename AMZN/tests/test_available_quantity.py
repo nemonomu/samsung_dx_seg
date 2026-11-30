@@ -18,7 +18,7 @@ from common.translations import translate_record_fields
 
 FIELD = "available_quantity_for_purchase"
 RAW = "Nur noch 2 auf Lager (mehr ist unterwegs)."
-TRANSLATED = "Only 2 left in stock (more on the way)."
+ALREADY_ENGLISH = "Only 2 left in stock (more on the way)."
 MONTHLY_PURCHASES = "50+ gekauft Mal im letzten Monat"
 
 
@@ -85,8 +85,8 @@ class AvailableQuantityTests(unittest.TestCase):
         row = parsers.parse_listing_html(card_html(), page=1, sort="main")[0]
         self.assertEqual(row[FIELD], RAW)
         self.assertEqual(row["inventory_status"], "Only 2 left in stock")
-        self.assertEqual(translate_record_fields({FIELD: RAW})[FIELD], TRANSLATED)
-        self.assertEqual(translate_record_fields({FIELD: TRANSLATED})[FIELD], TRANSLATED)
+        self.assertEqual(translate_record_fields({FIELD: RAW})[FIELD], RAW)
+        self.assertEqual(translate_record_fields({FIELD: ALREADY_ENGLISH})[FIELD], ALREADY_ENGLISH)
 
     def test_absent_quantity_and_bsr_are_null(self):
         for message, sort in (("Auf Lager", "main"), ("", "main"), (RAW, "bsr")):
@@ -108,7 +108,7 @@ class AvailableQuantityTests(unittest.TestCase):
                             "number_of_units_purchased_past_month": MONTHLY_PURCHASES,
                         },
                     )
-                    self.assertEqual(row[FIELD], TRANSLATED if main_value == RAW else None)
+                    self.assertEqual(row[FIELD], RAW if main_value == RAW else None)
                     self.assertEqual(row["inventory_status"], "Ready to ship in 3 to 5 days")
                     self.assertEqual(row["discount_type"], "Top Black Friday Deal")
                     self.assertEqual(row["sku_popularity"], "Amazon's Choice")
@@ -124,9 +124,9 @@ class AvailableQuantityTests(unittest.TestCase):
                 )
                 self.assertIsNone(row[FIELD])
 
-    def test_full_output_translates_main_quantity_and_keeps_null_without_main(self):
+    def test_full_output_preserves_main_quantity_and_null_without_main(self):
         for product in ("TV", "REF"):
-            for rank, value, expected in ((1, RAW, TRANSLATED), (1, None, None), (None, RAW, None)):
+            for rank, value, expected in ((1, RAW, RAW), (1, None, None), (None, RAW, None)):
                 with self.subTest(product=product, rank=rank, value=value):
                     with (
                         patch.object(full_output, "category_output_root", return_value=Path("unused")),

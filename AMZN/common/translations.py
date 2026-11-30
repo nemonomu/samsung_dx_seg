@@ -9,7 +9,6 @@ from common.ref_type_policy import apply_ref_type_policy, is_excluded_ref_type
 _EURO = chr(8364)
 
 TRANSLATED_FIELDS = {
-    "available_quantity_for_purchase",
     "discount_type",
     "sku_popularity",
     "sku_status",
