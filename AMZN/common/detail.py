@@ -168,6 +168,20 @@ def _has_normal_pdp_container(driver: Any | None) -> bool:
         return False
 
 
+def _discard_untrusted_zero(parsed: dict[str, Any], response: dict[str, Any], expected_asin: str | None = None) -> dict[str, Any]:
+    if parsed.get('star_rating') == '0':
+        valid = response.get('status') == 200 and not response.get('error')
+        if expected_asin:
+            from urllib.parse import urlsplit
+            import re
+            url = urlsplit(response.get('url') or '')
+            match = re.search(r'/(?:dp|gp/product|product-reviews)/([A-Z0-9]{10})(?:/|$)', url.path, re.I)
+            valid = valid and url.scheme == 'https' and url.hostname in {'amazon.de', 'www.amazon.de'} and bool(match) and match.group(1).upper() == expected_asin.upper()
+        if not valid:
+            parsed.pop('star_rating', None)
+    return parsed
+
+
 def _ref_retry_reason(driver: Any | None, parsed_detail: dict[str, Any]) -> str | None:
     """Return the single retry reason for an incomplete REF PDP, if applicable."""
     reasons = []
@@ -392,6 +406,7 @@ def run(cfg, *, limit: int = 0, start: int = 1, timeout: int = DEFAULT_TIMEOUT,
 
             if use_detail:
                 parsed_detail = selector_api.extract_detail(session.driver, selector_map, product=cfg.PRODUCT) if session.driver is not None and pdp.get("text") else {}
+                _discard_untrusted_zero(parsed_detail, pdp, landing_asin or asin)
                 if (
                     str(cfg.PRODUCT).lower() == "ref"
                     and product_url
@@ -424,6 +439,7 @@ def run(cfg, *, limit: int = 0, start: int = 1, timeout: int = DEFAULT_TIMEOUT,
                         )
                         retry_landing_url = retry_pdp.get("url") or product_url
                         retry_landing_asin = parsers.asin_from_url(retry_landing_url)
+                        _discard_untrusted_zero(retry_detail, retry_pdp, retry_landing_asin or asin)
                         retry_redirect_allowed = True
                         retry_redirect_decision = None
                         if _urls_differ(product_url, retry_landing_url):
@@ -514,6 +530,7 @@ def run(cfg, *, limit: int = 0, start: int = 1, timeout: int = DEFAULT_TIMEOUT,
                     )
                     if session.driver is not None and review.get("text"):
                         review_detail = selector_api.extract_detail(session.driver, selector_map, product=cfg.PRODUCT)
+                        _discard_untrusted_zero(review_detail, review, landing_asin or asin)
                         detail.update({k: v for k, v in review_detail.items()
                                        if k != "savings" and v not in (None, "") and detail.get(k) in (None, "")})
             if save_html:

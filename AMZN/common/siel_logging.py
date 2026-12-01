@@ -282,8 +282,8 @@ def parse_star_rating(value: Any) -> str | None:
     if value in (None, ""):
         return None
     text = str(value).strip()
-    if text.casefold() == "no customer reviews":
-        return "No customer reviews"
+    if re.sub(r"\s+", " ", text).casefold() == "no customer reviews":
+        return "0"
     for match in _STAR_RE.finditer(text):
         token = match.group(1).replace(",", ".")
         try:
