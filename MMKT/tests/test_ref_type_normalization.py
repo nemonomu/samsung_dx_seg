@@ -21,6 +21,15 @@ from ref import config as ref_config
 
 
 class RefTypeNormalizationTests(unittest.TestCase):
+    def test_explicit_cooling_capacity_takes_priority_over_title_total(self):
+        for name, cooling, total in (
+            ("SAMSUNG RS80F65KDFEF Side-by-Side 635 L", "420", "635"),
+            ("OK. OFK 651 E W Kombination aus statischer Kühlung 262 L", "191", "262"),
+        ):
+            with self.subTest(name=name):
+                features = {"Rauminhalt der Kühlfächer": cooling, "Gesamtrauminhalt": total}
+                self.assertEqual(f"{cooling}L", ref_config.extract_pdp_spec(features, name)["ref_capacity"])
+
     def test_gefrierbox_is_intentionally_empty_only_for_the_product_type(self):
         result = ref_config.extract_pdp_spec(
             {"Produkttyp": " Gefrierbox ", "Rauminhalt der K\u00fchlf\u00e4cher": "249"},

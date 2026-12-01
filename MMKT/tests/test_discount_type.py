@@ -99,6 +99,9 @@ class DiscountTranslationTests(unittest.TestCase):
 
     def test_variable_amounts_preserve_numbers_and_are_idempotent(self):
         cases = {
+            "Black Friday Deal": "Black Friday Deal",
+            "Nur Online": "Online only",
+            "100€ Cashback": "100€ cashback",
             "-50€ mit Kalibrierung": "-50€ with calibration",
             "-1.200,50 € mit Kalibrierung": "-1.200,50 € with calibration",
             "3,9% Finanzierung": "3,9% financing",
@@ -143,6 +146,25 @@ class DiscountTranslationTests(unittest.TestCase):
                 for row in (state_row, dom_row):
                     self.assertEqual(" ||| ".join(labels), row["discount_type"])
                     self.assertEqual(english, row["discount_type_en"])
+
+
+    def test_rendered_badges_reach_listing_output_with_state_fallback(self):
+        apollo = {
+            "page": {"__typename": "ProductListPage", "products": [
+                {"productId": "111"}, {"productId": "222"}]},
+            "first": {"__typename": "GraphqlProduct", "id": "111"},
+            "second": {"__typename": "GraphqlProduct", "id": "222"},
+            "badges": {"__typename": "CofrBadgesFeature", "id": "222",
+                       "computedBadges": [{"name": "Preisheld"}]},
+        }
+        html = (f'<script>window.__PRELOADED_STATE__ = {json.dumps({"apolloState": apollo})};</script>'
+                '<div id="mms-search-productlist"><ul role="list">'
+                '<li><a href="/de/product/_test-111.html">One</a>'
+                '<span data-test="mms-badge">Black Friday Deal</span></li>'
+                '<li><a href="/de/product/_test-222.html">Two</a></li></ul></div>')
+        rows = parse_listing_html(html)
+        self.assertEqual(["Black Friday Deal", "Preisheld"], [r["discount_type"] for r in rows])
+        self.assertEqual(["Black Friday Deal", "Price champion"], [r["discount_type_en"] for r in rows])
 
 
 class DiscountPipelineTests(unittest.TestCase):

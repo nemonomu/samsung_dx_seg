@@ -25,7 +25,7 @@ def _as_int(value):
         if value in ("", None):
             return None
         return int(float(str(value).replace(",", "").strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -52,9 +52,21 @@ def run(cfg, *, dry_run: bool | None = None) -> dict[str, Any]:
     if dry_run is None:
         dry_run = os.getenv("OTTO_DB_DRY_RUN", "0").strip().lower() in {"1", "true", "yes", "y"}
     batch_ids = sorted({(r.get("batch_id") or "").strip() for r in rows if (r.get("batch_id") or "").strip()})
+    # Completion-event counts must not stop loading when a rank is invalid.
+    ranks = {name: [_as_int(r.get(name)) for r in rows] for name in ("main_rank", "bsr_rank")}
     manifest: dict[str, Any] = {
         "run_type": "db_save", "product": cfg.PRODUCT, "schema": schema, "table": table,
         "account_name": cfg.ACCOUNT_NAME, "csv_rows": len(rows), "batch_ids": batch_ids,
+        "missing_batch_rows": sum(not str(r.get("batch_id") or "").strip() for r in rows),
+        "scope_mismatch_rows": sum(str(r.get("account_name") or "").strip() != cfg.ACCOUNT_NAME
+                                   or str(r.get("product") or "").strip() != cfg.PRODUCT
+                                   or str(r.get("country") or "").strip() != getattr(cfg, "COUNTRY", None) for r in rows),
+        "main_ranked_rows": sum(isinstance(rank, int) and rank > 0 for rank in ranks["main_rank"]),
+        "bsr_ranked_rows": sum(isinstance(rank, int) and rank > 0 for rank in ranks["bsr_rank"]),
+        "main_unique_ranks": len({rank for rank in ranks["main_rank"] if isinstance(rank, int) and rank > 0}),
+        "bsr_unique_ranks": len({rank for rank in ranks["bsr_rank"] if isinstance(rank, int) and rank > 0}),
+        "main_ranks": sorted({rank for rank in ranks["main_rank"] if isinstance(rank, int) and rank > 0}),
+        "bsr_ranks": sorted({rank for rank in ranks["bsr_rank"] if isinstance(rank, int) and rank > 0}),
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 

@@ -52,15 +52,13 @@ def _norm_liters(raw: str) -> str | None:
     return f"{int(val)}L" if val == int(val) else f"{val}L"
 
 
-def _ref_capacity(features: dict[str, str]) -> str | None:
-    """Fridge (cooling) compartment volume — PDP feature 'Rauminhalt der
-    Kühlfächer' (per user). Falls back to Gesamtrauminhalt; skips zero/blank
-    values (some marketplace listings report 0.0)."""
-    for key in ("Rauminhalt der Kühlfächer", "Gesamtrauminhalt"):
-        v = _norm_liters(text_clean(features.get(key)))
-        if v:
-            return v
-    return None
+def _ref_capacity(features: dict[str, str], name: str | None) -> str | None:
+    """Prefer the explicit cooling compartment capacity over total volume."""
+    return (
+        _norm_liters(text_clean(features.get("Rauminhalt der Kühlfächer")))
+        or _capacity_from_name(name)
+        or _norm_liters(text_clean(features.get("Gesamtrauminhalt")))
+    )
 
 
 _NAME_LITER = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:l|liter)\b", re.I)
@@ -236,7 +234,7 @@ def extract_pdp_spec(features: dict[str, str], name: str | None = None) -> dict[
                or _translate_type(raw_feature_type))
     result = {
         "ref_refrigerator_type": typ,
-        "ref_capacity": _capacity_from_name(name) or _ref_capacity(features),
+        "ref_capacity": _ref_capacity(features, name),
     }
     # A non-empty but excluded/unknown source type is a deliberate policy NULL,
     # not a failed parse. Keep that distinction in the internal detail row so

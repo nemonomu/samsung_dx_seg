@@ -26,7 +26,8 @@ def listing_exclusion_reason(row: dict[str, Any], product: str) -> str | None:
     description = _normalized(name)
     product_type = _normalized(row.get("product_type"))
     # Washer/dryer combinations, wash towers and laundry bundles remain eligible.
-    washing = r"waschmaschine|waschtrockner|wasch[\s/-]*trocken|wash[\s-]*tower|washer|washing[\s-]*machine"
+    # The retailer also spells Waschmaschine as Waschmaschiene in bundle titles.
+    washing = r"waschmaschie?ne|waschtrockner|wasch[\s/-]*trocken|wash[\s-]*tower|washer|washing[\s-]*machine"
     if re.search(washing, description + " " + product_type):
         return None
     description = product_type + " " + description

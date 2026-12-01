@@ -26,7 +26,7 @@
 | O20 | 수집 대상과 최종 파일 키 차이 | 배치 ID가 없는 과거 파일끼리 같은 실행인지 미확인. 새 listing manifest와 CSV의 실행 ID 대조는 과거 파일 차이의 원인 증명이 아님. `common/targets.py` |
 | O21 | 냉장고 총용량 오기입 | 동일 옵션 비교표 총용량 우선과 URL 수치 반례를 회귀 검증. `tests/test_spec_fallbacks.py` |
 | O22 | 음료 냉장고 용량 | 순용량과 총체적의 요구 정의가 미확정되어 판정 보류. |
-| O23 | 평점 필수 제약에 따른 적재 거절 | NULL을 0으로 조작하지 않고 제약을 보고하는 모의 테스트 통과. 운영의 현재 제약과 실제 적재는 별도 확인 필요. `common/db_save.py`, `tests/test_review_ratings.py` |
+| O23 필수 | 평점 제약에 따른 적재 거절 | NULL을 0으로 조작하지 않고 제약을 보고하는 모의 테스트 통과. 운영의 현재 제약과 실제 적재는 별도 확인 필요. `common/db_save.py`, `tests/test_review_ratings.py` |
 | O24 | 냉장고 유형 공란 | 기존 정책상 의도된 NULL과 PDP 보강 제외를 유지. 업무 정의의 별도 확인 전까지 수정 완료로 보지 않음. `common/ref_type_policy.py`, `tests/test_spec_fallbacks.py` |
 
 실시간 수집 실험은 DB·메일을 모의 처리했고 ZenRows 상세 보강을 끈 상태에서 네 품목 각 20개를 수집했다. 건조기의 BSR은 독립 목록이 아니라 메인 상위 순위다. 상세 원본 접근이 차단된 항목과 실제 ZenRows 연결·운영 적재는 검증하지 않았다.

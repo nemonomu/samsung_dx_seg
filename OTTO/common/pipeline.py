@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 import os
+from datetime import datetime, timezone
 
-from common import db_save, full_output, listing, notify, schema, targets
+from common import completion_event, db_save, full_output, listing, notify, schema, targets
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,32 +25,70 @@ def parse_args() -> argparse.Namespace:
 def run(cfg, args: argparse.Namespace | None = None) -> int:
     if args is None:
         args = parse_args()
+    started_at = datetime.now(timezone.utc).isoformat()
+    event_emitted = False
+
+    def emit(status, batch=None, counts=None):
+        try:
+            completion_event.record(cfg, started_at, status, batch, counts)
+        except OSError as exc:
+            # Collection may already be committed; do not retry it because event writing failed.
+            print(f"DX_COMPLETION_EVENT_WRITE_FAILED product={cfg.PRODUCT} status={status} "
+                  f"error={type(exc).__name__}", flush=True)
+
+    def db_finished(evidence, failed, ambiguous):
+        nonlocal event_emitted
+        if completion_event.full_run(args):
+            batch = completion_event.completed_batch(cfg, evidence) if not failed else None
+            saved = evidence.get("db") or {}
+            counts = {"MAIN": saved.get("main_ranked_rows"), "BSR": saved.get("bsr_ranked_rows"),
+                      "total": saved.get("inserted")} if batch else None
+            emit("completed" if batch else "unverified" if ambiguous or not failed else "failed", batch, counts)
+            event_emitted = True
+
+    try:
+        result, evidence = _run(cfg, args, db_finished)
+    except Exception:
+        if completion_event.full_run(args) and not event_emitted:
+            emit("failed")
+        raise
+    if completion_event.full_run(args) and not event_emitted:
+        emit("failed" if result else "unverified")
+    return result
+
+
+def _run(cfg, args: argparse.Namespace, db_finished):
     if getattr(args, "save_html", False):
         os.environ["OTTO_SAVE_HTML"] = "1"
     steps = {"schema", "listing", "targets", "full", "db", "notify"} if args.only == "all" else {s.strip() for s in args.only.split(",")}
     failed_steps: list[str] = []
+    evidence = {}
     if "schema" in steps:
         schema.run(cfg)
     if "listing" in steps:
-        listing.run(cfg)
+        evidence["listing"] = listing.run(cfg)
     if "targets" in steps:
-        targets.run(cfg)
+        evidence["targets"] = targets.run(cfg)
     if "full" in steps:
-        full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement, detail_sleep=args.detail_sleep)
+        evidence["full"] = full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement, detail_sleep=args.detail_sleep)
     if "db" in steps:
         # A DB failure (e.g. psycopg2 missing, connection error) must NOT skip the email:
         # log it loudly and continue so notify still runs.
+        ambiguous = False
         try:
             manifest = db_save.run(cfg, dry_run=True if args.db_dry_run else None)
+            evidence["db"] = manifest
             if manifest.get("success") is not True:
                 print(f"[db/{cfg.PRODUCT}] FAILED: {manifest.get('reason', 'unknown')} -- continuing to notify", flush=True)
                 failed_steps.append("db")
         except Exception as exc:
             print(f"[db/{cfg.PRODUCT}] FAILED: {exc!r} -- continuing to notify", flush=True)
             failed_steps.append("db")
+            ambiguous = True
+        db_finished(evidence, bool(failed_steps), ambiguous)
     if "notify" in steps:
         notify.run(cfg)
     if failed_steps:
         print(f"[run/{cfg.PRODUCT}] pipeline FAILED: {','.join(failed_steps)}", flush=True)
-        return 1
-    return 0
+        return 1, evidence
+    return 0, evidence

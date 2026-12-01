@@ -102,6 +102,7 @@ class ListingPolicyTests(unittest.TestCase):
     def test_laundry_combinations_bundles_and_frontloaders_are_retained(self):
         for title in [
             "HISENSE Waschmaschine und W\u00e4rmepumpentrockner Bundle",
+            "HISENSE Bundle Waschmaschiene WF5S1045BW + W\u00e4rmepumpentrockner DH5S102BW Bundle",
             "KOENIC Waschmaschine + W\u00e4rmepumpentrockner + Zwischenbaurahmen Bundle",
             "HAIER HWD130-BP14657U1 Waschtrockner",
             "LG WT1210BBF Wasch/Trocken-S\u00e4ule",
@@ -280,6 +281,15 @@ class CollectionTests(unittest.TestCase):
 
 
 class SavedOutputTests(unittest.TestCase):
+    def test_failure_notification_does_not_read_previous_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cfg = SimpleNamespace(OUTPUT_ROOT=root, PRODUCT="TV")
+            with patch.object(notify, "read_csv", side_effect=AssertionError("stale CSV")), \
+                    patch.object(notify, "env_value", side_effect=lambda key, default: default):
+                notify.run(cfg, pipeline_error="full=1")
+            self.assertIn("full=1", (root / "mmkt_email_report.txt").read_text(encoding="utf-8"))
+
     def test_listing_entrypoint_ignores_page_cap_and_uses_bsr_default(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -288,7 +298,7 @@ class SavedOutputTests(unittest.TestCase):
                                   BSR_URL="https://example.invalid/bsr?test=1")
             args = SimpleNamespace(product="ldy", sort="bsr", target=0, max_pages=1,
                                    page_retries=2, sleep=0, render_settle=0, sponsored_extra_wait=0,
-                                   timeout=90, transport="uc", output="")
+                                   timeout=90, transport="uc", output="", batch_id="m_20261111_010203")
             session = Mock(warmup_status=200)
             session.navigate.side_effect = [
                 {"html": page_html([("1", "Waschmaschine"), ("2", "Trockner")],
@@ -310,6 +320,9 @@ class SavedOutputTests(unittest.TestCase):
             self.assertEqual(["standard", "standard"], [r["listing_card_type"] for r in rows])
             self.assertEqual(rows, filter_listing_rows(rows, "ldy"))
             manifest = json.loads((root / "mmkt_step01_listing_bsr_manifest.json").read_text())
+            self.assertEqual("m_20261111_010203", manifest["batch_id"])
+            self.assertEqual({"m_20261111_010203"}, {row["batch_id"] for row in rows})
+            self.assertEqual({manifest["created_at"]}, {row["crawl_strdatetime"] for row in rows})
             self.assertEqual((100, 2, "last_page", True),
                              (manifest["target"], manifest["pages_fetched"],
                               manifest["stop_reason"], manifest["success"]))
