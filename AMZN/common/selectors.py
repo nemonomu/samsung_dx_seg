@@ -517,32 +517,8 @@ def extract_cards(driver, selectors: dict[str, dict[str, str | None]], *, sort: 
     return rows
 
 
-def _confirmed_no_reviews(driver) -> bool:
-    """Use visible review content on an identifiable Amazon product/review page."""
-    from urllib.parse import urlsplit
-    try:
-        url = urlsplit(driver.current_url)
-        if (url.scheme != 'https' or url.hostname not in {'amazon.de', 'www.amazon.de'}
-                or not re.search(r'/(?:dp|gp/product|product-reviews)/[A-Z0-9]{10}(?:/|$)', url.path, re.I)):
-            return False
-        html = (driver.page_source or '').casefold()
-        if any(marker in html for marker in ('/errors/validatecaptcha', 'robot check',
-                'sorry, we just need to make sure', 'bm-verify', '_sec/verify', 'request was throttled')):
-            return False
-        identity = driver.find_elements(By.CSS_SELECTOR, '#productTitle, #cm_cr-product_info [data-hook="product-link"]')
-        if not any(element.is_displayed() and str(element.text or '').strip() for element in identity):
-            return False
-        hints = ('no ratings yet', '0 global ratings', 'noch keine bewertungen', '0 globale bewertungen')
-        reviews = driver.find_elements(By.CSS_SELECTOR, '#reviewsMedley, #reviewsMedley_feature_div, #customerReviews, #cm_cr-review_list, #acrCustomerReviewText')
-        return any(element.is_displayed() and re.sub(r'\s+', ' ', str(element.text or '')).strip().casefold() in hints
-                   for element in reviews)
-    except (AttributeError, TypeError, WebDriverException):
-        return False
-
-
 def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, product: str = "TV") -> dict[str, Any]:
     data: dict[str, Any] = {"savings": None}
-    no_reviews_selected = False
     is_ref = str(product).lower() == "ref"
     for field in EXPAND_FIELDS:
         if field in selectors:
@@ -612,11 +588,6 @@ def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, produ
             continue
         value = extract_single(driver, selector, attr=ATTR_FIELDS.get(field))
         if value:
-            is_no_reviews = field == 'star_rating' and re.sub(r'\s+', ' ', value).strip().casefold() == 'no customer reviews'
-            if is_no_reviews and not _confirmed_no_reviews(driver):
-                continue
-            if is_no_reviews:
-                no_reviews_selected = True
             data[field] = normalize_field(field, value)
 
     html = ""
@@ -670,18 +641,22 @@ def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, produ
                 data[field] = normalize_field(field, parsed_fallback.get(field))
     elif is_ref:
         data["ref_refrigerator_type"] = resolve_ref_refrigerator_type(data.get("retailer_sku_name"))
-    if no_reviews_selected:
-        count = siel_logging.parse_count_of_ratings(data.get('count_of_star_ratings'))
-        if count is not None and int(count) > 0:
-            data.pop('star_rating', None)
     if (
         "star_rating" in selector_fields
         and "count_of_star_ratings" in selector_fields
         and not data.get("star_rating")
-        and data.get("count_of_star_ratings") in (None, "", "0")
+        and not data.get("count_of_star_ratings")
         and html
     ):
-        if _confirmed_no_reviews(driver):
-            data["star_rating"] = "0"
+        lower_html = html.casefold()
+        no_review_hints = (
+            "no customer reviews",
+            "there are 0 customer reviews",
+            "keine kundenrezensionen",
+            "0 kundenrezensionen",
+            "noch keine kundenrezensionen",
+        )
+        if any(hint in lower_html for hint in no_review_hints):
+            data["star_rating"] = "No customer reviews"
             data["count_of_star_ratings"] = "0"
     return data
