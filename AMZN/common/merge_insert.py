@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from common import item_mst, parsers, siel_logging as siel_log
+from common import column_evidence, item_mst, parsers, siel_logging as siel_log
 from common.config import run_meta
 from common.full_output import BASE_FIELDS
 from common.io_util import ACCOUNT_NAME, COUNTRY, RETAILER, category_output_root, db_config, split_table, write_csv, write_json
@@ -196,6 +196,10 @@ def make_row(cfg, main_rec: dict[str, Any] | None, bsr_rec: dict[str, Any] | Non
         row[field] = _first(detail_values.get(field), primary.get(field))
     if redirect_listing_only:
         row["_redirect_listing_only"] = True
+    observation = detail_rec.get("_column_evidence")
+    if (isinstance(observation, dict) and not row["redirect"] and not detail_skip
+            and observation.get("item") == row["item"] and observation.get("product_url") == row["product_url"]):
+        row["_column_evidence"] = observation
     _normalize_merged_row(row)
     translate_record_fields(row)
     return row
@@ -267,6 +271,7 @@ def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
     schema, table = split_table(cfg.DB_TABLE)
     batch_ids = sorted({str(r.get("batch_id") or "").strip() for r in rows if r.get("batch_id")})
     product_lower = getattr(cfg, "PRODUCT", "").lower()
+    production_table = cfg.DB_TABLE == f"dx_seg.dx_seg_{product_lower}_retail_com"
     manifest: dict[str, Any] = {
         "run_type": "jsonl_db_save",
         "product": cfg.PRODUCT,
@@ -331,6 +336,8 @@ def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
             deleted = 0
             with conn.cursor() as cur:
                 if batch_ids:
+                    if production_table:
+                        column_evidence.invalidate_existing(cfg.PRODUCT.upper(), batch_ids)
                     cur.execute(
                         f"DELETE FROM {_quote(schema)}.{_quote(table)} WHERE batch_id = ANY(%s) AND account_name = ANY(%s)",
                         (batch_ids, _account_delete_names()),
@@ -355,6 +362,8 @@ def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
         item_mst=mst,
     )
     write_json(out / manifest_name, manifest)
+    if production_table and "savings" in insert_cols:
+        column_evidence.publish(cfg.PRODUCT.upper(), preview_path, rows)
     return manifest
 
 

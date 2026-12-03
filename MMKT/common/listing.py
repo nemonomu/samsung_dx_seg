@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
+import os
 import sys
 import time
 from datetime import datetime
@@ -310,10 +312,12 @@ def main() -> int:
 
     out_path = Path(args.output) if args.output else cfg.OUTPUT_ROOT / f"mmkt_listing_{args.sort}.csv"
     with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        columns = CSV_COLUMNS + ["_column_price_source"] if os.getenv("DX_COLUMN_EVIDENCE_DIR") else CSV_COLUMNS
+        writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         for row in ordered:
-            writer.writerow(row)
+            source = row.get("_column_price_source")
+            writer.writerow(dict(row, _column_price_source=json.dumps(source, ensure_ascii=False)) if source else row)
 
     manifest = {
         "run_type": f"mmkt_step01_listing_{args.sort}",

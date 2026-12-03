@@ -1,6 +1,7 @@
 """Bounded HTTP and lazy, same-option PDP supplementation."""
 import io
 import json
+import os
 import re
 import time
 from collections import Counter
@@ -11,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
 
-from common import compare, datasheet, listing, review_rating
+from common import column_evidence, compare, datasheet, listing, review_rating
 from dry.config import CAPACITY_LABELS, CATEGORY_LABELS, COMPARE_LABELS, SEARCH_TERM, SEARCH_URL, DryError, PDF_PARSE_TIMEOUT, PDF_MAX_ATTEMPTS
 from dry.fields import capacity, capacity_candidate, capacity_label, public_product_url, text, loading, savings, DRYER, valid_sku, sku_rejection, dimension_sku
 from dry.pdf_process import pdf_attempt
@@ -259,9 +260,9 @@ class Client:
         # LDY scope: a new top-level batch starts fresh; recursive splits share state.
         state = _state if _state is not None else {"bad_ids": 0}
         self.events.emit("tile_targets", variation_ids=needed)
+        url = listing.CROCOTILE_URL + "?variationIds=" + ",".join(quote(v, safe="") for v in needed)
         try:
-            data, _ = self.fetch(listing.CROCOTILE_URL + "?variationIds=" + ",".join(quote(v, safe="") for v in needed),
-                                 "tiles", kind="json", headers=listing.CROCOTILE_HEADERS)
+            data, response = self.fetch(url, "tiles", kind="json", headers=listing.CROCOTILE_HEADERS)
         except RequestFailure as exc:
             if exc.status != 400:
                 raise
@@ -300,6 +301,11 @@ class Client:
             vid = str(tile.get("variationId") or "")
             if vid in needed:
                 self.tile_cache[vid] = minimal_tile(tile)
+                if (os.getenv("DX_COLUMN_EVIDENCE_DIR") and counts[vid] == 1
+                        and response.get("status") == 200 and response.get("final_url") == url):
+                    self.tile_cache[vid]["_column_price_source"] = [
+                        dict(observation, comparison="presence") for observation in column_evidence.capture_prices(tile)
+                    ]
                 self.events.emit("parsed", endpoint="tiles", count=1)
         return {vid: deepcopy(self.tile_cache[vid]) for vid in ids if vid in self.tile_cache}
 

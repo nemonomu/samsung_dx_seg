@@ -70,7 +70,11 @@ def _run(cfg, args: argparse.Namespace, db_finished):
     if "targets" in steps:
         evidence["targets"] = targets.run(cfg)
     if "full" in steps:
-        evidence["full"] = full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement, detail_sleep=args.detail_sleep)
+        listing_result = evidence.get("listing") or {}
+        fresh_listing = (listing_result.get("run_id") if listing_result.get("success") is True
+                         and "targets" in steps and not evidence["targets"].get("warnings") else None)
+        evidence["full"] = full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement,
+                                          detail_sleep=args.detail_sleep, listing_run_id=fresh_listing)
     if "db" in steps:
         # A DB failure (e.g. psycopg2 missing, connection error) must NOT skip the email:
         # log it loudly and continue so notify still runs.

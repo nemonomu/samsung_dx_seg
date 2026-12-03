@@ -264,6 +264,23 @@ class DryPipelineTests(unittest.TestCase):
             setattr(args, key, value)
         return args
 
+    def test_production_output_path_carries_confirmed_rendered_price_evidence(self):
+        html = page_html([("1", "Trockner")], shown=1, total=1)
+        html = html.replace('"page":', '"price:1": {"__typename":"CofrPriceFeature","id":"1",'
+                            '"price":{"amount":399.99}}, "page":')
+        html = html.replace('Trockner</a></article>',
+                            'Trockner</a><div data-test="mms-price">399,99 €</div></article>')
+        browser = Browser({("main", 1): html, ("bsr", 1): html})
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            with patch.dict("os.environ", {"DX_COLUMN_EVIDENCE_DIR": str(root / "evidence")}):
+                manifest = run.crawl(self.args(root, target=1, bsr_target=1), browser)
+            evidence = root / "evidence" / "SEG" / "LDY_DRYER" / "mediamarkt"
+            payload = json.loads(next(evidence.glob("*/*.json")).read_bytes())
+            self.assertEqual((payload["batch_id"], payload["output_sha256"]),
+                             (manifest["batch_id"], manifest["output_digest"]))
+            self.assertEqual(payload["observations"][0]["comparison"], "presence")
+
     def test_spelling_variant_keeps_raw_name_sku_ranks_and_filtered_products(self):
         raw_name = "BRAND MODEL123 Wärmepumpetrockner (9,0 kg, Weiß)"
         browser = Browser({

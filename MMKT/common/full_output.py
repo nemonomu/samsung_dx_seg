@@ -24,6 +24,7 @@ from typing import Any
 
 import importlib
 
+from common import column_evidence
 from common.config import ACCOUNT_NAME, COUNTRY, PAGE_TYPE, ensure_dirs, read_csv, write_json
 from common.discount_types import normalize_discount_rows
 from common.parsers import IS_BUNDLE, is_bundle_product
@@ -174,6 +175,7 @@ def main() -> int:
     union_ids += [sid for sid in bsr_by_id if sid not in main_by_id]  # then BSR-only
 
     rows: list[dict[str, Any]] = []
+    observations = []
     missing_detail = 0
     bsr_only = 0
     for sku_id in union_ids:
@@ -217,6 +219,8 @@ def main() -> int:
                 or str(d.get("ref_refrigerator_type") or "").strip().casefold() == "gefrierbox"):
             rows[-1]["ref_refrigerator_type"] = None
             rows[-1]["_ref_type_gefrierbox"] = True
+        if l.get("batch_id") == run_meta["batch_id"]:
+            observations.extend(column_evidence.bind(l, rows[-1]))
 
     discount_translation = normalize_discount_rows(rows)
     for row in rows:
@@ -228,6 +232,7 @@ def main() -> int:
         writer = csv.DictWriter(fh, fieldnames=full_columns(cfg), extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    column_evidence.publish(cfg.PRODUCT, run_meta["crawl_strdatetime"], run_meta["batch_id"], out_path, observations)
 
     batch_ids = sorted({(r.get("batch_id") or "").strip() for r in rows if r.get("batch_id")})
     with_bsr = sum(1 for r in rows if r.get("bsr_rank"))

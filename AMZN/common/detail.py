@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from common import parsers, selectors as selector_api, siel_logging as siel_log
+from common import column_evidence, parsers, selectors as selector_api, siel_logging as siel_log
 from common.config import DEFAULT_SLEEP, DEFAULT_TIMEOUT
 from common.http import save_text
 from common.io_util import category_output_root, category_reference_root, read_csv, write_csv, write_json
@@ -489,6 +489,10 @@ def run(cfg, *, limit: int = 0, start: int = 1, timeout: int = DEFAULT_TIMEOUT,
                 detail["savings"] = parsed_detail.get("savings")
                 detail["item"] = asin if detail.get("_detail_skip") else landing_asin or asin
                 detail["product_url"] = product_url
+                if (os.getenv("DX_COLUMN_EVIDENCE_DIR") and not detail.get("redirect")
+                        and not detail.get("_detail_skip") and detail["item"] == asin):
+                    if observation := column_evidence.capture(selected_pdp, asin, product_url):
+                        detail["_column_evidence"] = observation
                 r_url = review_url(landing_url if use_detail else product_url, landing_asin if use_detail else asin)
                 if (
                     not detail.get("_detail_skip")

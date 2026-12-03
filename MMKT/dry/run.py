@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import time
 from pathlib import Path
 from datetime import datetime
 
+from common import column_evidence
 from common.config import page_url
 from common.parsers import extract_listing_pagination, extract_sponsored_diagnostics, parse_listing_html
 from dry import config
@@ -397,6 +399,12 @@ def crawl(args, session, meta=None, *, manifest=None, started=None) -> dict:
             failure(exc, code="FINAL_CSV_SAVE_FAILED")
             raise CollectionError("FINAL_CSV_SAVE_FAILED") from None
         manifest["csv"].update(state="saved", rows=len(rows))
+        if os.getenv("DX_COLUMN_EVIDENCE_DIR") and getattr(args, "table", "production") == "production":
+            sources = {row["sku_id"]: row for row in listing_results["bsr"]}
+            sources.update((row["sku_id"], row) for row in listing_results["main"])
+            observations = [obs for row in rows
+                            for obs in column_evidence.bind(sources.get(row["item"], {}), row, presence=True)]
+            column_evidence.publish("LDY_DRYER", meta["crawl_datetime"], meta["batch_id"], path, observations)
         refresh()
         manifest.update(success=True, state="complete", output_rows=len(rows),
                         collection_status="partial" if product_failures else "complete",

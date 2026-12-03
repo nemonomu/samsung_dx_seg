@@ -21,7 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from common import translate
+from common import column_evidence, translate
 from common.parsers import ensure_variation_query, parse_topseller_page
 from common.discount_stickers import (
     apply_campaign_title, campaign_title, pdp_sticker_title, sticker_diagnostics, sticker_fields,
@@ -398,9 +398,10 @@ def fetch_crocotile_batch(
     duplicate_ids = [vid for vid, count in counts.items() if vid and vid in ids and count > 1]
     unexpected_ids = list(dict.fromkeys(vid for vid in returned_ids if vid and vid not in ids))
     invalid_rows = sum(1 for vid in returned_ids if not vid) + (0 if isinstance(data, list) else 1)
-    valid_items = [
-        item for item, vid in zip(items, returned_ids) if vid in ids
-    ]
+    valid_items = [item for item, vid in zip(items, returned_ids) if vid in ids]
+    if os.getenv("DX_COLUMN_EVIDENCE_DIR") and meta.get("http_status") == 200 and meta.get("final_url") == url:
+        valid_items = [dict(item, _column_price_source=column_evidence.capture_prices(item))
+                       if counts[_text(item.get("variationId"))] == 1 else item for item in valid_items]
     valid_ids = {_text(item.get("variationId")) for item in valid_items}
     failed_ids = [vid for vid in ids if vid not in valid_ids]
     diagnostics.append({
@@ -604,6 +605,8 @@ def run(cfg) -> dict[str, Any]:
             row["discount_sticker_run_id"] = run_id
             tile = tiles.get(str(row.get("variation_id") or ""))
             if tile:
+                if observations := tile.get("_column_price_source"):
+                    row["_column_price_source"] = json.dumps(observations, ensure_ascii=False)
                 row.update({key: value for key, value in crocotile_fields(tile, row.get("retailer_sku_name")).items()
                             if value not in (None, "") or key.startswith("discount_")})
             if not row.get("discount_type_image_url"):

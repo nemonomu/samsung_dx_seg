@@ -13,7 +13,9 @@ Plus position (display rank) and sku_id for joining to PDP.
 from __future__ import annotations
 
 import json
+import os
 import re
+from datetime import datetime
 from typing import Any
 
 from common.discount_types import TEXT_TRANSLATIONS, translate_discount_type
@@ -212,9 +214,11 @@ def _dom_price_fields(card) -> dict[str, Any]:
         lambda tag: getattr(tag, "name", None)
         and "mms-strike-price-type" in str(tag.get("data-test") or "")
     )
-    original = _parse_dom_euro(strike.get_text(" ", strip=True)) if strike else None
+    original_quote = strike.get_text(" ", strip=True) if strike else None
+    original = _parse_dom_euro(original_quote)
 
     final = None
+    final_quote = None
     for node in price_root.find_all(string=re.compile(r"€")):
         parent = getattr(node, "parent", None)
         if parent is None:
@@ -233,6 +237,7 @@ def _dom_price_fields(card) -> dict[str, Any]:
         value = _parse_dom_euro(str(node))
         if value is not None:
             final = value
+            final_quote = str(node).strip()
             break
 
     price_text = price_root.get_text(" ", strip=True)
@@ -241,6 +246,8 @@ def _dom_price_fields(card) -> dict[str, Any]:
         "final": final,
         "original": original,
         "savings": f"-{pct.group(1)}%" if pct else None,
+        "final_quote": final_quote,
+        "original_quote": original_quote,
     }
 
 
@@ -384,6 +391,13 @@ def extract_rendered_listing_rows(html: str) -> tuple[list[dict[str, Any]], dict
             "is_available": None,
             "listing_card_type": card_type,
         })
+        if os.getenv("DX_COLUMN_EVIDENCE_DIR") and not banner:
+            observed_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            prices = [dict(field=f"{kind}_sku_price", quote=price[f"{kind}_quote"],
+                           value=format_euro(price[kind]), observed_at=observed_at)
+                      for kind in ("final", "original") if price[kind] is not None]
+            if prices:
+                rows[-1]["_column_price_source"] = {"url": url, "prices": prices}
 
     diagnostics["sponsored_product_ids"] = sorted(sponsored_ids)
     diagnostics["banner_product_ids"] = sorted(banner_ids)
@@ -500,6 +514,13 @@ def parse_listing_html(
             "Sponsored" if pid in legacy_sponsored_ids else None
         )
         row["listing_card_type"] = rendered.get("listing_card_type")
+        if captured := rendered.get("_column_price_source"):
+            # A preloaded offer can differ from the on-screen offer. Only bind
+            # price roles supported by both representations when both exist.
+            prices = [obs for obs in captured["prices"]
+                      if state_row is None or state_row.get(obs["field"]) == obs["value"]]
+            if prices:
+                row["_column_price_source"] = {**captured, "prices": prices}
         row["position"] = base_rank + len(rows) + 1
         rows.append(row)
         used_ids.add(pid)

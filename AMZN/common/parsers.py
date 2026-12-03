@@ -33,7 +33,7 @@ def normalize_savings_percentage(value: Any) -> str | None:
     return text if float(text[:-1].replace(",", ".")) <= 100 else None
 
 
-def _savings_percentage(soup: BeautifulSoup) -> str | None:
+def visible_savings_labels(soup: BeautifulSoup):
     # Scope to the current PDP price block, excluding coupons, energy labels,
     # recommendations and the accessibility sentence containing the price.
     for block in soup.select(
@@ -47,10 +47,14 @@ def _savings_percentage(soup: BeautifulSoup) -> str | None:
                 for parent in (node, *node.parents)
             ):
                 continue
-            value = normalize_savings_percentage(node.get_text(" "))
+            quote = clean_text(node.get_text(" "))
+            value = normalize_savings_percentage(quote)
             if value is not None:
-                return value
-    return None
+                yield quote, value
+
+
+def _savings_percentage(soup: BeautifulSoup) -> str | None:
+    return next((value for _, value in visible_savings_labels(soup)), None)
 
 
 def canonical_url(url: str | None) -> str | None:

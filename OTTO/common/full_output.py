@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from common import datasheet, raw_html
+from common import column_evidence, datasheet, raw_html
 from common.discount_stickers import refresh_sticker_fields, sticker_diagnostics
 from common.io_util import category_output_root
 from common.parsers import REVIEW_SUMMARY_ENABLED, ensure_variation_query, format_detailed_review_content, parse_review_document
@@ -318,7 +318,7 @@ def write_output(path: Path, fields: list[str], rows: list[dict[str, Any]]) -> N
 
 
 def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows", timeout: int = 45,
-        detail_sleep: float = 1.0, proxy_country: str = "de") -> dict[str, Any]:
+        detail_sleep: float = 1.0, proxy_country: str = "de", listing_run_id: str | None = None) -> dict[str, Any]:
     from common.io_util import write_json
 
     out = category_output_root(cfg.PRODUCT.lower())
@@ -590,6 +590,18 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
 
     output_csv = out / "otto_full_output.csv"
     write_output(output_csv, fields, rows)
+    if listing_run_id:
+        observations = []
+        for target, row in zip(selected, rows):
+            raw_capture = target.get("_column_price_source")
+            if raw_capture and target.get("discount_sticker_run_id") == listing_run_id:
+                try:
+                    captured = json.loads(raw_capture)
+                    observations.extend(column_evidence.for_output(target, row, captured))
+                except (TypeError, ValueError):
+                    print(f"[full/{cfg.PRODUCT}][WARN] invalid column evidence input", flush=True)
+        column_evidence.publish(cfg.PRODUCT, run_meta["crawl_strdatetime"], run_meta["batch_id"],
+                                output_csv, observations)
 
     # Read-only fill-rate QA: never changes a collected value, only reports coverage so a
     # silent regression (e.g. a truncated category set nulling loading_type) is visible in

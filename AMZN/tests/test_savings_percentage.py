@@ -1,12 +1,14 @@
 """Offline PDP percentage collection and CSV/DB propagation contracts."""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from common import db_save, full_output, merge_insert, parsers, selectors, siel_logging
+from common import column_evidence, db_save, full_output, merge_insert, parsers, selectors, siel_logging
 
 
 def pdp(value: str | None, *, block: str = "corePriceDisplay_desktop_feature_div") -> str:
@@ -32,6 +34,42 @@ class Driver:
 
 
 class SavingsPercentageTests(unittest.TestCase):
+    def test_batch_evidence_requires_current_pdp_offer_and_is_invalidated_by_replacement(self):
+        asin = "B012345678"
+        url = f"https://www.amazon.de/dp/{asin}"
+        html = pdp("-31 %").replace("</body>", f'<input id="ASIN" value="{asin}"></body>')
+        response = {"status": 200, "url": url, "text": html}
+        capture = column_evidence.capture(response, asin, url)
+        self.assertEqual((capture["quote"], capture["value"]), ("-31 %", "31%"))
+        self.assertIsNone(column_evidence.capture(response | {"url": url.replace(asin, "B012345679")}, asin, url))
+        self.assertIsNone(column_evidence.capture(response | {"status": 429}, asin, url))
+        self.assertIsNone(column_evidence.capture(response | {"text": html.replace('value="' + asin, 'value="wrong')}, asin, url))
+        for product in ("TV", "REF"):
+            with self.subTest(product=product), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                preview = root / "merged.csv"
+                preview.write_bytes(b"item,savings\nB012345678,\n")
+                batch = "a_20261203_101000"
+                detail = dict(
+                    item=asin, product_url=url, batch_id=batch, crawl_datetime="2026-12-03 10:10:00",
+                    _column_evidence=capture,
+                )
+                config = SimpleNamespace(PRODUCT=product)
+                row = merge_insert.make_row(config, None, None, detail)
+                self.assertIsNone(row["savings"])
+                mismatched = merge_insert.make_row(config, {"asin": asin, "product_url": url + "?other=1"}, None, detail)
+                self.assertNotIn("_column_evidence", mismatched)
+                with patch.dict("os.environ", {"DX_COLUMN_EVIDENCE_DIR": str(root)}):
+                    column_evidence.publish(product, preview, [row])
+                    archive = root / "SEG" / product / "amazon" / "2026-12-03" / f"{batch}.json"
+                    written = archive.read_bytes()
+                    self.assertEqual(json.loads(written)["observations"][0]["value"], "31%")
+                    column_evidence.invalidate_existing(product, [batch])
+                    self.assertTrue(archive.with_suffix(".invalid").is_file())
+                    row["_column_evidence"] = capture | {"value": "22%"}
+                    column_evidence.publish(product, preview, [row])
+                    self.assertEqual(archive.read_bytes(), written)
+
     def test_ref_and_ldy_samples_and_tv_use_the_displayed_percentage(self):
         for product, raw, expected in (
             ("REF", "-31&nbsp;%", "31%"),

@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from common import column_evidence
 from dry import config, storage, history, notify
 from dry.client import Client, RequestFailure, COMPARISON_FIELD_LABELS
 from dry.events import Events
@@ -203,7 +204,7 @@ def supplement_comparisons(client, events, chunk, chars_by_id, options, referenc
                     remember_reference(vid)
 
 
-def collect(client, events, state, save):
+def collect(client, events, state, save, *, observations=None):
     rows = []
     stats = state["counts"] = dict(reviewed=0, excluded=0, duplicates=0, ambiguous=0, selected=0,
         item_failures=0, eligible=0, tile_http_400_failures=0, supplemented_items=0,
@@ -259,6 +260,8 @@ def collect(client, events, state, save):
                     batch_id=state["batch_id"], **selected)
                 for field in ("final_sku_price", "original_sku_price", "savings"):
                     row[field] = target.get(field)
+                if observations is not None:
+                    observations.extend(column_evidence.for_output(target, row, target.get("_column_price_source", ())))
                 outcome = product_outcome(target, chars, pdf, rating, row, options=options, pdp=pdp)
                 for counter in ("supplemented_items", "incomplete_items", "pdp_conflict_items", "request_error_items",
                                 "extraction_error_items", "price_warning_items"):
@@ -322,8 +325,10 @@ def execute(*, limit=config.DEFAULT_LIMIT, table=config.DEFAULT_TABLE, output_ro
             phase = "collection"
             storage.checkpoint(directory, rows, state)
             client = client_factory(events)
+            observations = []
             try:
-                rows = collect(client, events, state, lambda current: storage.checkpoint(directory, current, state))
+                rows = collect(client, events, state, lambda current: storage.checkpoint(directory, current, state),
+                               observations=observations)
             finally:
                 close = getattr(client, "close", None)
                 if close:
@@ -337,6 +342,9 @@ def execute(*, limit=config.DEFAULT_LIMIT, table=config.DEFAULT_TABLE, output_ro
                 state["history_backfill"] = (backfill or history.backfill)(table, events, rows)
             with events.stage("CSV 저장"):
                 storage.checkpoint(directory, rows, state)
+            if table == config.DEFAULT_TABLE:
+                column_evidence.publish("LDY_DRYER", state["crawl_datetime"], batch_id,
+                                        directory / "otto_dry.csv", observations)
         state["db_status"] = "running"
         phase = "database"
         storage.atomic_json(directory / "state.json", state)

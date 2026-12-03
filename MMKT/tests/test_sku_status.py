@@ -3,14 +3,17 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 MMKT_ROOT = Path(__file__).resolve().parents[1]
 if str(MMKT_ROOT) not in sys.path:
     sys.path.insert(0, str(MMKT_ROOT))
 
+from common import column_evidence
 from common.parsers import (
     extract_rendered_listing_rows,
     extract_sponsored_diagnostics,
@@ -62,6 +65,33 @@ def listing_html(*, first_ad_data=None, rendered_sponsored: bool = False) -> str
 
 
 class SkuStatusTests(unittest.TestCase):
+    def test_column_price_evidence_binds_the_rendered_card_and_batch(self):
+        html = listing_html().replace(
+            'Organic TV</a></article>',
+            'Organic TV</a><div data-test="mms-price"><span>399,99 €</span></div></article>',
+        )
+        quote = '{"__typename":"CofrPriceFeature","id":"222","price":{"amount":399.99}}'
+        html = html.replace('"GraphqlProduct:222":', '"CofrPriceFeature:222": ' + quote + ', "GraphqlProduct:222":')
+        with tempfile.TemporaryDirectory() as temporary, patch.dict("os.environ", {"DX_COLUMN_EVIDENCE_DIR": temporary}):
+            row = next(row for row in parse_listing_html(html) if row["sku_id"] == "222")
+            conflicting = next(row for row in parse_listing_html(html.replace("399.99", "499.99")) if row["sku_id"] == "222")
+            self.assertNotIn("_column_price_source", conflicting)
+            row["_column_price_source"] = json.dumps(row["_column_price_source"])
+            output = {"item": "222", "product_url": row["product_url"]}
+            self.assertEqual(column_evidence.bind(row, output | {"item": "111"}), [])
+            self.assertEqual(column_evidence.bind(row, output | {"product_url": row["product_url"].replace("222", "111")}), [])
+            csv_path = Path(temporary) / "output.csv"
+            csv_path.write_bytes(b"item,final_sku_price\n222,\n")
+            day, batch = "2026-12-03", "m_20261203_101000"
+            for product in ("TV", "REF", "LDY", "LDY_DRYER"):
+                observations = column_evidence.bind(row, output, presence=product == "LDY_DRYER")
+                column_evidence.publish(product, day + " 10:10:00", batch, csv_path, observations)
+                archive = Path(temporary) / "SEG" / product / "mediamarkt" / day / f"{batch}.json"
+                record = json.loads(archive.read_bytes())
+                self.assertEqual(record["retailer"], "Mediamarkt" if product == "LDY_DRYER" else "MediaMarkt")
+                self.assertEqual(record["observations"][0]["quote"], "399,99 €")
+                self.assertEqual(record["observations"][0]["value"], "399,99 €")
+
     def test_rendered_gesponsert_recovers_null_ad_data(self):
         diagnostics = {}
         rows = parse_listing_html(
