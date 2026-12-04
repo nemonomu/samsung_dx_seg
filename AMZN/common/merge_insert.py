@@ -262,7 +262,7 @@ def _safe_item_mst_upsert(conn, schema: str, product_lower: str, rows: list[dict
 
 
 def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
-                manifest_name: str = "step14_jsonl_db_save_manifest.json") -> dict[str, Any]:
+                manifest_name: str = "step14_jsonl_db_save_manifest.json", attempt=None) -> dict[str, Any]:
     for row in rows:
         apply_ref_type_policy(row)
         if "savings" in row:
@@ -353,6 +353,9 @@ def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
     finally:
         conn.close()
 
+    if attempt and production_table and {"batch_id", "crawl_strdatetime", "main_rank", "bsr_rank"} <= set(insert_cols):
+        attempt.committed_rows(rows, "crawl_strdatetime")
+
     manifest.update(
         success=True,
         skipped=False,
@@ -368,14 +371,14 @@ def insert_rows(cfg, rows: list[dict[str, Any]], *, dry_run: bool = False,
 
 
 def insert_jsonl(cfg, jsonl_path: str | Path, *, dry_run: bool = False,
-                 expected_rows: int | None = None) -> dict[str, Any]:
+                 expected_rows: int | None = None, attempt=None) -> dict[str, Any]:
     rows = merge_jsonl(cfg, jsonl_path)
     if expected_rows is not None and len(rows) != expected_rows:
         raise RuntimeError(
             "JSONL completeness gate failed before DB insert: "
             f"merged_rows={len(rows)} expected_rows={expected_rows}"
         )
-    manifest = insert_rows(cfg, rows, dry_run=dry_run)
+    manifest = insert_rows(cfg, rows, dry_run=dry_run, **({"attempt": attempt} if attempt else {}))
     manifest["jsonl_path"] = str(jsonl_path)
     write_json(category_output_root(cfg.PRODUCT) / "step14_jsonl_db_save_manifest.json", manifest)
     return manifest

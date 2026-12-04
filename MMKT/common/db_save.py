@@ -46,6 +46,7 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("MMKT_DB_DRY_RUN", "0").strip().lower() in {"1", "true", "yes", "y"},
         help="Map rows and report, but do not connect/write.",
     )
+    p.add_argument("--receipt-attempt", help=argparse.SUPPRESS)
     return p.parse_args()
 
 
@@ -293,6 +294,19 @@ def main() -> int:
             "inserted": inserted,
         }
     )
+    if (args.receipt_attempt and os.getenv("DX_DDAY_RECEIPTS_DIR")
+            and schema == "dx_seg" and table == f"dx_seg_{args.product}_retail_com"
+            and {"batch_id", "crawl_strdatetime", "main_rank", "bsr_rank"} <= set(insert_columns)):
+        manifest["receipt_attempt"] = args.receipt_attempt
+        dates = {str(row.get("crawl_strdatetime") or "")[:10] for row in rows}
+        scoped = [row for row in rows if str(row.get("page_type") or "").strip().lower() in {"main", "bsr"}]
+        if (len(dates) == 1 and len(batch_ids) == 1 and len(scoped) == inserted
+                and {"main_rank", "bsr_rank", "batch_id", "crawl_strdatetime"} <= set(insert_columns)):
+            manifest["receipt"] = [
+                next(iter(dates)), batch_ids[0], inserted,
+                sum(_has_value(row.get("main_rank")) for row in scoped),
+                sum(_has_value(row.get("bsr_rank")) for row in scoped),
+            ]
     write_json(cfg.OUTPUT_ROOT / "step14_db_save_manifest.json", manifest)
     print(f"[step14] target={schema}.{table} account={ACCOUNT_NAME} "
           f"inserted={inserted} columns={len(insert_columns)} (insert-only, no delete)")

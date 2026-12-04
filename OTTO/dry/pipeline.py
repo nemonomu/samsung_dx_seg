@@ -2,7 +2,11 @@
 import time
 from datetime import datetime
 from pathlib import Path
+import sys
 from uuid import uuid4
+
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from collection_receipt import collection_attempt
 
 from common import column_evidence
 from dry import config, storage, history, notify
@@ -288,6 +292,14 @@ def collect(client, events, state, save, *, observations=None):
 
 def execute(*, limit=config.DEFAULT_LIMIT, table=config.DEFAULT_TABLE, output_root=config.OUTPUT_ROOT,
             load_only=None, client_factory=Client, database=storage.database, backfill=None, notifier=None):
+    now = datetime.now()
+    batch_id = "o_" + now.strftime("%Y%m%d_%H%M%S")
+    enabled = not load_only and limit == config.DEFAULT_LIMIT and table == config.DEFAULT_TABLE
+    with collection_attempt("SEG", "LDY_DRYER", "OTTO", now.date(), batch_id, enabled=enabled) as attempt:
+        return _execute(limit, table, output_root, load_only, client_factory, database, backfill, notifier, now, attempt)
+
+
+def _execute(limit, table, output_root, load_only, client_factory, database, backfill, notifier, now, attempt):
     storage.table_parts(table)
     if limit <= 0:
         raise config.DryError("limit_must_be_positive")
@@ -302,7 +314,6 @@ def execute(*, limit=config.DEFAULT_LIMIT, table=config.DEFAULT_TABLE, output_ro
         # Preserve original item errors when an old shortfall or completed batch is reloaded.
         state.update({key: original[key] for key in ("counts", "end_reason", "shortfall_reason", "history_backfill") if key in original})
     else:
-        now = datetime.now()
         batch_id = "o_" + now.strftime("%Y%m%d_%H%M%S")
         directory = Path(output_root).resolve() / batch_id
         rows = []
@@ -357,6 +368,12 @@ def execute(*, limit=config.DEFAULT_LIMIT, table=config.DEFAULT_TABLE, output_ro
         if state.get("history_backfill", {}).get("error") or any(state.get("counts", {}).get(k) for k in
                 ("item_failures", "request_error_items", "extraction_error_items", "price_warning_items")):
             code = 2
+        if (code == 0 and state["collection_status"] == "complete" and state["db_status"] == "loaded"
+                and state["database"].get("inserted") == len(rows)):
+            attempt.committed_rows(rows, "crawl_datetime")
+        elif (code == 0 and not rows and state["collection_status"] == "complete"
+              and state.get("end_reason") == "actual_search_end" and state["db_status"] == "skipped_empty"):
+            attempt.empty()
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, config.DryError) else type(exc).__name__
         if phase == "collection":

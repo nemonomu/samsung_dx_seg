@@ -7,9 +7,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import sys
 import time
 from pathlib import Path
 from datetime import datetime
+
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from collection_receipt import collection_attempt
 
 from common import column_evidence
 from common.config import page_url
@@ -447,7 +451,7 @@ def crawl(args, session, meta=None, *, manifest=None, started=None) -> dict:
         raise
 
 
-def load_output(args, table):
+def load_output(args, table, *, attempt=None):
     context("output_validation", table=".".join(table))
     path = args.output_dir / "mmkt_dry_output.csv"
     rows, manifest = load_validated_output(path, with_manifest=True)
@@ -467,6 +471,8 @@ def load_output(args, table):
             manifest["database"].update(state="skipped_empty", db_written=False, **result)
             write_json(manifest_path, manifest)
             emit("db_skipped", reason="confirmed_empty_result", rows=0)
+            if attempt and manifest.get("collection_status") == "complete":
+                attempt.empty()
             return manifest, result
         try:
             write_json(manifest_path, manifest)
@@ -474,6 +480,8 @@ def load_output(args, table):
             raise DatabaseError("DB_STATE_SAVE_FAILED", db_written=False) from None
         result = inspect_or_insert(table, rows)
         written = True
+        if attempt and not manifest.get("product_failure_count", 0) and result.get("inserted") == len(rows):
+            attempt.committed_rows(rows, "crawl_datetime")
         manifest["database"].update(state="success", db_written=True, **result)
         try:
             write_json(manifest_path, manifest)
@@ -495,9 +503,17 @@ def load_output(args, table):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    meta = run_metadata()
+    enabled = (args.table == "production" and not (args.collect_only or args.check_table or args.write_db)
+               and args.target == config.MAIN_TARGET_UNIQUE and args.bsr_target == config.BSR_TARGET_UNIQUE)
+    with collection_attempt("SEG", "LDY_DRYER", "Mediamarkt", meta["crawl_datetime"][:10],
+                            meta["batch_id"], enabled=enabled) as attempt:
+        return _main(args, meta, attempt)
+
+
+def _main(args, meta, attempt):
     table = config.TEST_TABLE if args.table == "test" else config.PRODUCTION_TABLE
     session = None
-    meta = run_metadata()
     collection_success = False
     artifact_ready = False
     db_written = False
@@ -562,7 +578,7 @@ def main(argv=None) -> int:
                     session.close()
                 session = None
             if not args.collect_only:
-                manifest, result = load_output(args, table)
+                manifest, result = load_output(args, table, **({'attempt': attempt} if attempt.root else {}))
                 artifact_ready = True
                 collection_success = not manifest.get("product_failure_count", 0)
                 db_written = manifest["database"].get("db_written") is True

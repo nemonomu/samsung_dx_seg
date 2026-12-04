@@ -7,7 +7,11 @@ import sys
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
 from typing import Any
+
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from collection_receipt import collection_attempt
 
 from common import detail, full_output, listing, merge_insert, notify, siel_logging as siel_log, targets
 from common.config import BSR_TARGET, DEFAULT_SLEEP, LISTING_TARGET, run_meta
@@ -181,6 +185,20 @@ def _run_bsr_with_retries(cfg, args: argparse.Namespace, *, batch_id: str, emit)
 def run(cfg, args: argparse.Namespace | None = None) -> int:
     args = args or parse_args()
     steps = _steps(args.only)
+    if steps == {"notify"}:
+        return _run(cfg, args, None, None)
+    meta = run_meta("a")
+    full = (args.only == "all" and not args.db_dry_run and not args.no_auto_insert
+            and args.start == 1 and args.limit == 0 and args.max_detail is None
+            and args.max_rank == LISTING_TARGET and args.bsr_max_rank == BSR_TARGET
+            and args.max_pages == 30)
+    with collection_attempt("SEG", cfg.PRODUCT, "Amazon", datetime.now().date(),
+                            meta["batch_id"], enabled=full) as attempt:
+        return _run(cfg, args, meta, attempt)
+
+
+def _run(cfg, args, meta, attempt):
+    steps = _steps(args.only)
     out = category_output_root(cfg.PRODUCT)
     out.mkdir(parents=True, exist_ok=True)
     if steps == {"notify"} and (out / "step00_run_manifest.json").exists():
@@ -192,7 +210,7 @@ def run(cfg, args: argparse.Namespace | None = None) -> int:
             f"sent={notify_manifest.get('sent')} error={notify_manifest.get('error')}"
         )
         return 0
-    meta = run_meta("a")
+    meta = meta or run_meta("a")
     batch_id = meta["batch_id"]
     jsonl_path = out / f"amzn_{cfg.PRODUCT.lower()}_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
     run_log_path = siel_log.setup_run(cfg.PRODUCT, jsonl_path)
@@ -309,6 +327,8 @@ def run(cfg, args: argparse.Namespace | None = None) -> int:
                     jsonl_path,
                     dry_run=args.db_dry_run,
                     expected_rows=expected_rows,
+                    **({"attempt": attempt} if attempt and attempt.root
+                       and main_manifest.get("success") is not False else {}),
                 )
                 manifest["stage"] = "db_insert_summary"
                 manifest["run_log_path"] = str(run_log_path)

@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
+from pathlib import Path
 from datetime import datetime, timezone
+
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from collection_receipt import collection_attempt
 
 from common import completion_event, db_save, full_output, listing, notify, schema, targets
 
@@ -25,6 +30,13 @@ def parse_args() -> argparse.Namespace:
 def run(cfg, args: argparse.Namespace | None = None) -> int:
     if args is None:
         args = parse_args()
+    db_dry_run = os.getenv("OTTO_DB_DRY_RUN", "").strip().lower() in {"1", "true", "yes", "y"}
+    with collection_attempt("SEG", cfg.PRODUCT, "OTTO", datetime.now().date(),
+                            enabled=completion_event.full_run(args) and not db_dry_run) as attempt:
+        return _run_with_event(cfg, args, attempt)
+
+
+def _run_with_event(cfg, args, attempt):
     started_at = datetime.now(timezone.utc).isoformat()
     event_emitted = False
 
@@ -43,6 +55,10 @@ def run(cfg, args: argparse.Namespace | None = None) -> int:
             saved = evidence.get("db") or {}
             counts = {"MAIN": saved.get("main_ranked_rows"), "BSR": saved.get("bsr_ranked_rows"),
                       "total": saved.get("inserted")} if batch else None
+            if batch:
+                source_date = (evidence.get("full") or {}).get("source_date")
+                if source_date:
+                    attempt.committed(source_date, batch, counts["total"], counts["MAIN"], counts["BSR"])
             emit("completed" if batch else "unverified" if ambiguous or not failed else "failed", batch, counts)
             event_emitted = True
 
