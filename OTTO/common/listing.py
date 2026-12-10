@@ -1,27 +1,35 @@
-"""Step01 (shared): collect an OTTO topseller listing via everglades + crocotile.
+"""Step01 (shared): collect the OTTO Topseller tiles, then hydrate their attributes.
 
-Category-driven: the everglades suchbegriff comes from cfg.SUCHBEGRIFF (umlauts
+Category-driven: the suchbegriff comes from cfg.SUCHBEGRIFF (umlauts
 transliterated). All crocotile topInfos are stored generically as a top_infos JSON
 column so each category can pick its spec fields (TV diagonal, REF/LDY capacity).
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
+import re
 import time
+import zlib
+from collections import Counter
 from datetime import datetime
-from typing import Any
+from http.client import HTTPException
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from common import translate
-from common.parsers import ensure_variation_query
-from common.discount_stickers import sticker_fields, sticker_diagnostics
+from common.parsers import ensure_variation_query, parse_topseller_page
+from common.discount_stickers import (
+    apply_campaign_title, campaign_title, pdp_sticker_title, sticker_diagnostics, sticker_fields,
+)
 from common.io_util import REFERENCES_ROOT, category_output_root, ensure_dirs, write_csv, write_json
 
 EVERGLADES_URL = "https://www.otto.de/everglades/products"
+TILELIST_URL = "https://www.otto.de/dundee/tilelist"
 CROCOTILE_URL = "https://www.otto.de/crocotile/tile/data"
 OTTO_BASE_URL = "https://www.otto.de"
 
@@ -130,6 +138,14 @@ def fetch_json(
     *,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
+    return _fetch(url, referer, json.loads, timeout, retries, extra_headers=extra_headers)
+
+
+def _fetch(
+    url: str, referer: str, parse: Callable[[bytes], Any],
+    timeout: int = DEFAULT_TIMEOUT, retries: int = 2,
+    *, extra_headers: dict[str, str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     last_failure: ListingFetchError | None = None
     for attempt in range(retries + 1):
         started = time.perf_counter()
@@ -141,7 +157,9 @@ def fetch_json(
             with urlopen(Request(url, headers=request_headers, method="GET"), timeout=timeout) as resp:
                 body = resp.read()
                 status = resp.status
+                final_url = resp.geturl()
                 response_headers = dict(resp.headers.items())
+                compressed = resp.headers.get("Content-Encoding", "").casefold() == "gzip"
         except HTTPError as exc:
             try:
                 body = exc.read()
@@ -157,16 +175,19 @@ def fetch_json(
                 cause=exc,
                 attempts=attempt + 1,
             )
-        except URLError as exc:
+        except (URLError, TimeoutError) as exc:
             last_failure = ListingFetchError(url, cause=exc, attempts=attempt + 1)
         else:
+            decoded = body
             try:
-                payload = json.loads(body.decode("utf-8"))
-            except json.JSONDecodeError as exc:
+                if compressed:
+                    decoded = gzip.decompress(body)
+                payload = parse(decoded)
+            except (ValueError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
                 last_failure = ListingFetchError(
                     url,
                     status=status,
-                    body=body,
+                    body=decoded,
                     headers=response_headers,
                     cause=exc,
                     attempts=attempt + 1,
@@ -174,6 +195,7 @@ def fetch_json(
             else:
                 meta = {
                     "http_status": status,
+                    "final_url": final_url,
                     "body_bytes": len(body),
                     "body_sha1": hashlib.sha1(body).hexdigest(),
                     "elapsed_seconds": round(time.perf_counter() - started, 3),
@@ -185,7 +207,7 @@ def fetch_json(
             last_failure.status is None
             or last_failure.status in (408, 425, 429)
             or last_failure.status >= 500
-            or isinstance(last_failure.cause, json.JSONDecodeError)
+            or isinstance(last_failure.cause, (ValueError, gzip.BadGzipFile, EOFError, zlib.error))
         )
         if attempt >= retries or not retryable:
             break
@@ -193,6 +215,59 @@ def fetch_json(
 
     assert last_failure is not None
     raise last_failure from last_failure.cause
+
+
+def fetch_topseller_page(suchbegriff: str, offset: int, referer: str) -> tuple[tuple[list[dict[str, Any]], bool], dict[str, Any]]:
+    # The storefront response provides the actual order and sponsored placements.
+    rule = f"(und.(suchbegriff.{suchbegriff}).(~.(v.1)))"
+    url = TILELIST_URL + "?" + urlencode({
+        "rule": rule, "entryRule": rule, "sortiertnach": "topseller", "o": offset,
+    })
+    return _fetch(url, referer, lambda body: parse_topseller_page(body, offset),
+                  extra_headers={"Accept": "text/html", "Accept-Encoding": "gzip"})
+
+
+def fetch_discount_title(row: dict[str, Any], suchbegriff: str, referer: str) -> tuple[str | None, str | None, str | None]:
+    variation_id = _text(row.get("variation_id")) or ""
+    deal_id = _text(row.get("discount_type_deal_id")) or ""
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in (variation_id, deal_id)):
+        return None, None, "missing_or_invalid_campaign_identity"
+
+    path = f"/benefit-sheet/sheet/listProductCampaignFlag/{deal_id}"
+    params = urlencode({
+        "variationId": variation_id,
+        "contextDreson": f"(und.(suchbegriff.{suchbegriff}).(~.(v.1)))",
+    })
+    candidates = [(OTTO_BASE_URL + path + "?" + params, campaign_title, "campaign_sheet")]
+    try:
+        product = urlsplit(row.get("product_url") or "")
+    except ValueError:
+        product = None
+    if product and product.scheme == "https" and product.netloc == "www.otto.de" and product.path.startswith("/p/"):
+        product_url = ensure_variation_query(product.geturl(), variation_id)
+        candidates.append((product_url, lambda body: pdp_sticker_title(body, variation_id, deal_id), "pdp_sticker"))
+
+    errors = []
+    for url, parse, source in candidates:
+        if REQUEST_SLEEP > 0:
+            time.sleep(REQUEST_SLEEP)
+        try:
+            title, meta = _fetch(url, referer, parse, timeout=8, retries=0,
+                                 extra_headers={"Accept": "text/html", "Accept-Encoding": "gzip"})
+        except (ListingFetchError, HTTPException, OSError) as exc:
+            status = getattr(exc, "status", None)
+            errors.append(f"{source}:HTTP {status}" if status else f"{source}:{type(exc).__name__}")
+            continue
+        final = urlsplit(meta["final_url"])
+        origin_valid = final.scheme == "https" and final.netloc == "www.otto.de"
+        identity_valid = (
+            final.path == path and parse_qs(final.query).get("variationId") == [variation_id]
+            if source == "campaign_sheet" else final.path.startswith("/p/")
+        )
+        if meta["http_status"] == 200 and origin_valid and identity_valid and title:
+            return title, source, None
+        errors.append(f"{source}:title_missing_or_unverified")
+    return None, None, ", ".join(errors)
 
 
 def build_everglades_url(suchbegriff: str, offset: int) -> str:
@@ -317,17 +392,31 @@ def fetch_crocotile_batch(
             ) from exc
         return [], ids
 
-    items = [item for item in (data if isinstance(data, list) else []) if isinstance(item, dict)]
+    items = data if isinstance(data, list) else []
+    returned_ids = [_text(item.get("variationId")) if isinstance(item, dict) else None for item in items]
+    counts = Counter(returned_ids)
+    duplicate_ids = [vid for vid, count in counts.items() if vid and vid in ids and count > 1]
+    unexpected_ids = list(dict.fromkeys(vid for vid in returned_ids if vid and vid not in ids))
+    invalid_rows = sum(1 for vid in returned_ids if not vid) + (0 if isinstance(data, list) else 1)
+    valid_items = [
+        item for item, vid in zip(items, returned_ids) if vid in ids
+    ]
+    valid_ids = {_text(item.get("variationId")) for item in valid_items}
+    failed_ids = [vid for vid in ids if vid not in valid_ids]
     diagnostics.append({
         "attempted_at": attempted_at,
         "variation_ids": ids,
         "requested": len(ids),
         "returned": len(items),
         "split_depth": _split_depth,
-        "outcome": "success",
+        "outcome": "incomplete" if failed_ids or unexpected_ids or invalid_rows or duplicate_ids else "success",
+        "failed_ids": failed_ids,
+        "unexpected_ids": unexpected_ids,
+        "duplicate_ids": duplicate_ids,
+        "invalid_rows": invalid_rows,
         **{k: meta.get(k) for k in ("http_status", "body_bytes", "body_sha1", "elapsed_seconds")},
     })
-    return items, []
+    return valid_items, failed_ids
 
 
 def crocotile_fields(tile: dict[str, Any], fallback_name: Any) -> dict[str, Any]:
@@ -394,7 +483,7 @@ def run(cfg) -> dict[str, Any]:
         "created_at": started.isoformat(timespec="seconds"),
         "suchbegriff": cfg.SUCHBEGRIFF,
         "listing_pages_requested": LISTING_PAGES_TO_COLLECT,
-        "listing_positions_per_page": LISTING_POSITIONS_PER_PAGE,
+        "listing_source": "topseller_tilelist",
         "crocotile_batch_size": CROCOTILE_BATCH_SIZE,
         "output": str(listing_csv),
         "request_diagnostics": str(diagnostics_path),
@@ -406,22 +495,86 @@ def run(cfg) -> dict[str, Any]:
     vids: list[str] = []
     tiles: dict[str, dict[str, Any]] = {}
     failed_ids: list[str] = []
-    everglades_meta: list[dict[str, Any]] = []
+    tilelist_meta: list[dict[str, Any]] = []
+    fallback_pages = 0
+    listing_warnings: list[str] = []
     crocotile_diagnostics: list[dict[str, Any]] = []
-    phase = "everglades"
+    phase = "tilelist"
+    initial_error = None
     try:
-        organic_per_page = LISTING_POSITIONS_PER_PAGE - len(SPONSORED_SLOT_POSITIONS)
+        offset = 0
         for page in range(1, LISTING_PAGES_TO_COLLECT + 1):
-            offset = (page - 1) * organic_per_page
-            data, meta = fetch_json(build_everglades_url(cfg.SUCHBEGRIFF, offset), cfg.WARMUP_LISTING_URL)
-            rows.extend(compose_rows(page, offset, data))
-            everglades_meta.append({
+            try:
+                (page_rows, has_next), meta = fetch_topseller_page(cfg.SUCHBEGRIFF, offset, cfg.WARMUP_LISTING_URL)
+            except ListingFetchError as exc:
+                if not rows:
+                    initial_error = exc
+                listing_warnings.append(f"page {page} request failed ({type(exc).__name__}, HTTP {exc.status}); retaining prior pages")
+                print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+                break
+            positions = [row["display_rank"] for row in page_rows]
+            if positions != list(range(len(rows) + 1, len(rows) + len(page_rows) + 1)):
+                listing_warnings.append(f"page {page} has repeated, missing or out-of-order positions")
+                print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+            if not page_rows:
+                listing_warnings.append(f"page {page} has no verifiable product cards")
+            organic = sum(row["exposure_type"] == "organic" for row in page_rows)
+            rows.extend(dict(row, page_number=page, page_offset=offset) for row in page_rows)
+            tilelist_meta.append({
                 "page": page,
                 "offset": offset,
+                "organic_rows": organic,
+                "sponsored_rows": len(page_rows) - organic,
                 **{k: meta.get(k) for k in ("http_status", "body_bytes", "elapsed_seconds")},
             })
+            if has_next and not organic:
+                listing_warnings.append(f"page {page} cannot advance the organic offset")
+                print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}; retrying the current offset", flush=True)
+            if not has_next:
+                break
+            # OTTO paginates the ranked stream; ads occupy display slots without consuming its offset.
+            offset += organic
             if REQUEST_SLEEP > 0:
                 time.sleep(REQUEST_SLEEP)
+        if not rows:
+            listing_warnings.append("screen listing unavailable; trying existing API as final fallback; screen ranks are unverified")
+            print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+            organic_offset = 0
+            for page in range(1, LISTING_PAGES_TO_COLLECT + 1):
+                try:
+                    data, _ = fetch_json(build_everglades_url(cfg.SUCHBEGRIFF, organic_offset), cfg.WARMUP_LISTING_URL)
+                except ListingFetchError as exc:
+                    listing_warnings.append(f"fallback page {page} request failed (HTTP {exc.status}); retaining collected rows")
+                    print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+                    break
+                ranked = products_for_intent(data, "ranked")
+                sponsored = products_for_intent(data, "sponsored")
+                fallback_rows = []
+                for exposure, products in (("organic", ranked), ("sponsored", sponsored)):
+                    for product in products:
+                        vid = _text(product.get("bestVariationId"))
+                        fallback_rows.append({
+                            "source": "topseller_api_fallback", "page_number": page,
+                            "page_offset": organic_offset, "exposure_type": exposure,
+                            "product_id": _text(product.get("id")), "variation_id": vid,
+                            "product_url": ensure_variation_query(_abs_url(product.get("variationPath")), vid),
+                            "retailer_sku_name": _text(product.get("name")),
+                        })
+                if not fallback_rows:
+                    listing_warnings.append(f"fallback page {page} returned no products")
+                    print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+                    break
+                rows.extend(fallback_rows)
+                fallback_pages += 1
+                if not ranked:
+                    listing_warnings.append(f"fallback page {page} has no organic products to advance the offset")
+                    print(f"[listing/{cfg.PRODUCT}][WARN] {listing_warnings[-1]}", flush=True)
+                    break
+                organic_offset += len(ranked)
+                if REQUEST_SLEEP > 0:
+                    time.sleep(REQUEST_SLEEP)
+            if not rows and initial_error:
+                raise initial_error
         assign_exposure(rows)
 
         seen: set[str] = set()
@@ -445,20 +598,37 @@ def run(cfg) -> dict[str, Any]:
             if REQUEST_SLEEP > 0:
                 time.sleep(REQUEST_SLEEP)
 
-        phase = "write_output"
+        phase = "discount_stickers"
+        titles = {}
         for row in rows:
             row["discount_sticker_run_id"] = run_id
             tile = tiles.get(str(row.get("variation_id") or ""))
             if tile:
                 row.update({key: value for key, value in crocotile_fields(tile, row.get("retailer_sku_name")).items()
                             if value not in (None, "") or key.startswith("discount_")})
+            if not row.get("discount_type_image_url"):
+                continue
+            key = (row.get("variation_id"), row.get("discount_type_deal_id"))
+            if key not in titles:
+                titles[key] = fetch_discount_title(row, cfg.SUCHBEGRIFF, cfg.WARMUP_LISTING_URL)
+                if titles[key][2]:
+                    print(f"[WARN][discount_type] product={cfg.PRODUCT} variation_id={key[0]} "
+                          f"deal_id={key[1]} lookup_error={titles[key][2]}", flush=True)
+            raw, source, error = titles[key]
+            if raw and source:
+                apply_campaign_title(row, raw, source)
+            if error:
+                row["discount_sticker_lookup_error"] = error
 
+        phase = "write_output"
         discount_stickers = sticker_diagnostics(
             rows, cache_dir=REFERENCES_ROOT / "discount_stickers", product=cfg.PRODUCT, log=True,
         )
         write_csv(listing_csv, rows)
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        status = "completed_with_warnings" if failed_ids or discount_stickers["unknown_image_count"] else "completed"
+        anomalies = [attempt for attempt in crocotile_diagnostics
+                     if attempt.get("unexpected_ids") or attempt.get("invalid_rows") or attempt.get("duplicate_ids")]
+        status = "completed_with_warnings" if failed_ids or anomalies or listing_warnings or discount_stickers["unknown_image_count"] else "completed"
         write_json(diagnostics_path, {
             "run_id": run_id,
             "status": status,
@@ -475,19 +645,22 @@ def run(cfg) -> dict[str, Any]:
         manifest = {
             **base_manifest,
             "status": status,
-            "success": True,
+            "success": bool(rows),
+            "listing_warnings": listing_warnings,
             "finished_at": finished_at,
-            "listing_pages_collected": len(everglades_meta),
+            "listing_source": "topseller_api_fallback" if fallback_pages else "topseller_tilelist",
+            "listing_pages_collected": fallback_pages if fallback_pages else len(tilelist_meta),
             "listing_rows": len(rows),
             "unique_variation_ids": len(vids),
             "crocotile_returned": len(tiles),
             "crocotile_complete": not failed_ids,
             "crocotile_failed_ids": failed_ids,
+            "crocotile_response_anomalies": anomalies,
             "crocotile_attempt_count": len(crocotile_diagnostics),
             "crocotile_http_400_count": sum(
                 1 for attempt in crocotile_diagnostics if attempt.get("http_status") == 400
             ),
-            "everglades_requests": everglades_meta,
+            "tilelist_requests": tilelist_meta,
             "crocotile_requests": successful_crocotile_requests,
             "discount_stickers": discount_stickers,
         }
@@ -517,7 +690,7 @@ def run(cfg) -> dict[str, Any]:
             "finished_at": finished_at,
             "failed_phase": phase,
             "error": error_detail,
-            "listing_pages_collected": len(everglades_meta),
+            "listing_pages_collected": len(tilelist_meta),
             "listing_rows_in_memory": len(rows),
             "unique_variation_ids": len(vids),
             "crocotile_returned": len(tiles),
@@ -526,7 +699,7 @@ def run(cfg) -> dict[str, Any]:
             "crocotile_http_400_count": sum(
                 1 for attempt in crocotile_diagnostics if attempt.get("http_status") == 400
             ),
-            "everglades_requests": everglades_meta,
+            "tilelist_requests": tilelist_meta,
         }
         write_json(manifest_path, failure_manifest)
         print(

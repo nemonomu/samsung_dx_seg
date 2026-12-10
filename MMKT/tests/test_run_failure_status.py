@@ -14,6 +14,17 @@ import run as mmkt_run
 
 
 class MmktRunFailureStatusTests(unittest.TestCase):
+    def test_main_and_bsr_share_one_batch_identifier(self):
+        argv = ["run.py", "--product", "tv", "--steps", "listing,bsr"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(mmkt_run, "run_step", return_value=0) as mocked, \
+                patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(0, mmkt_run.main())
+        calls = [call.args for call in mocked.call_args_list]
+        batches = [call[call.index("--batch-id") + 1] for call in calls]
+        self.assertEqual(batches[0], batches[1])
+        self.assertRegex(batches[0], r"^m_\d{8}_\d{6}$")
+
     def test_detail_failure_preserves_existing_database_backfill_flow(self):
         argv = ["run.py", "--product", "ldy", "--steps", "detail,full,db,notify"]
         with patch.object(sys, "argv", argv), \
@@ -32,6 +43,7 @@ class MmktRunFailureStatusTests(unittest.TestCase):
             result = mmkt_run.main()
         self.assertEqual(1, result)
         self.assertEqual(["common.listing", "common.notify"], [call.args[0] for call in mocked.call_args_list])
+        self.assertEqual(("--pipeline-error", "listing=1"), mocked.call_args.args[-2:])
 
     def test_failure_is_returned_after_remaining_selected_steps_run(self):
         argv = ["run.py", "--product", "tv", "--steps", "listing,notify"]

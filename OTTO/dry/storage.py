@@ -53,8 +53,7 @@ def read_output(path):
         if (row.get("id") or row.get("batch_id") != state.get("batch_id")
                 or row.get("main_rank") != str(rank) or row.get("bsr_rank") != expected_bsr
                 or row.get("country") != COUNTRY or row.get("account_name") != ACCOUNT_NAME
-                or not row.get("item") or not row.get("product_url")
-                or row.get("count_of_reviews") != row.get("count_of_star_ratings")):
+                or not row.get("item") or not row.get("product_url")):
             raise DryError("output_row_identity_or_rank_invalid")
         name = name_key(row.get("retailer_sku_name"))
         if not name or name in names:
@@ -128,8 +127,16 @@ def typed(value, column, meta):
         raw = raw.strip().replace("\u00a0", "").replace(" ", "")
         if column in {"final_sku_price", "original_sku_price"}:
             raw = raw.replace("EUR", "").replace("€", "")
+            if any(mark in raw for mark in ("-", "–", "−")) and not re.fullmatch(
+                    r"\+?(?:\d+|\d{1,3}(?:\.\d{3})+),[-–]", raw):
+                print(f"[dry/db][WARN] unusual numeric format in {column}", flush=True)
             if "," in raw:
+                whole = raw.split(",", 1)[0]
+                if "." in whole and not re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+", whole):
+                    print(f"[dry/db][WARN] unusual numeric format in {column}", flush=True)
                 raw = raw.replace(".", "").replace(",", ".").replace("–", "00").replace("-", "00")
+            elif re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+", raw):
+                raw = raw.replace(".", "")
         elif column == "savings":
             raw = raw.removesuffix("%").replace(",", ".")
         try:

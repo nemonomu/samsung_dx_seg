@@ -259,10 +259,16 @@ def _send(subject: str, body: str) -> tuple[bool, int, str | None]:
         return False, len(recipients), type(exc).__name__ + ": " + str(exc)
 
 
-def run(cfg) -> dict[str, Any]:
+def run(cfg, *, pipeline_error: str = "") -> dict[str, Any]:
     out = cfg.OUTPUT_ROOT
-    rows = read_csv(out / "mmkt_full_output.csv")
-    subject, report = build_report(cfg, rows)
+    if pipeline_error:
+        # A failed pipeline must not report a previous run's CSV as current.
+        out.mkdir(parents=True, exist_ok=True)
+        subject = f"[CHECK] [SEG] MediaMarkt {cfg.PRODUCT} crawl failed"
+        report = f"MediaMarkt {cfg.PRODUCT} failed steps: {pipeline_error}\n"
+    else:
+        rows = read_csv(out / "mmkt_full_output.csv")
+        subject, report = build_report(cfg, rows)
     (out / "mmkt_email_report.txt").write_text(report, encoding="utf-8")
 
     notify = _truthy(env_value("SEG_EMAIL_NOTIFY", "0"))
@@ -273,6 +279,8 @@ def run(cfg) -> dict[str, Any]:
     manifest = {"run_type": "email_notify", "product": cfg.PRODUCT, "account_name": ACCOUNT_NAME,
                 "notify": notify, "dry_run": dry, "sent": sent, "recipients_count": n_to,
                 "error": error, "report": str(out / "mmkt_email_report.txt")}
+    if pipeline_error:
+        manifest["pipeline_error"] = pipeline_error
     write_json(out / "step15_email_notify_manifest.json", manifest)
     print(f"[notify/{cfg.PRODUCT}] sent={sent} dry_run={dry} recipients={n_to} error={error}")
     return manifest
@@ -281,8 +289,9 @@ def run(cfg) -> dict[str, Any]:
 def main() -> int:
     p = argparse.ArgumentParser(description="Email the MMKT crawl report for a product.")
     p.add_argument("--product", required=True, choices=["tv", "ref", "ldy"])
+    p.add_argument("--pipeline-error", default="")
     args = p.parse_args()
-    run(load_cfg(args.product))
+    run(load_cfg(args.product), pipeline_error=args.pipeline_error)
     return 0
 
 

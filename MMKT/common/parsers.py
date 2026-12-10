@@ -491,6 +491,10 @@ def parse_listing_html(
         pid = rendered["sku_id"]
         state_row = state_by_id.get(pid)
         row = dict(state_row or rendered)
+        # Retain the rendered badge when the structured listing omits it.
+        if rendered.get("discount_type") and not row.get("discount_type"):
+            row["discount_type"] = rendered["discount_type"]
+            row["discount_type_en"] = rendered["discount_type_en"]
         # DOM labels belong to this occurrence, not every appearance of its SKU.
         row["sku_status"] = rendered.get("sku_status") or (
             "Sponsored" if pid in legacy_sponsored_ids else None

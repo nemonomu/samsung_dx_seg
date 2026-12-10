@@ -79,6 +79,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transport", choices=["uc", "zenrows"], default="uc",
                    help="uc = local undetected-chromedriver (no ZenRows); zenrows = legacy")
     p.add_argument("--output", default="")
+    p.add_argument("--batch-id", default="", help="shared batch ID for paired Main and BSR collection")
     return p.parse_args()
 
 
@@ -181,12 +182,17 @@ def main() -> int:
         raise ValueError("listing target must be positive")
     stamp = now_stamp()
     # Run meta mirrors OTTO step09 (batch_id prefix "m_" for MediaMarkt).
-    run_now = datetime.now()
+    collected_at = datetime.now()
+    batch_id = getattr(args, "batch_id", "")
+    # Paired listings share identity but keep each listing's actual collection time.
+    if batch_id:
+        datetime.strptime(batch_id, "m_%Y%m%d_%H%M%S")
+    run_now = collected_at
     crawl_dt = run_now.strftime("%Y-%m-%d %H:%M:%S")
     run_meta = {
         "crawl_strdatetime": crawl_dt,
         "calendar_week": "w" + str(run_now.isocalendar().week),
-        "batch_id": "m_" + run_now.strftime("%Y%m%d_%H%M%S"),
+        "batch_id": batch_id or "m_" + run_now.strftime("%Y%m%d_%H%M%S"),
     }
     listing_root = REFERENCES_ROOT / "listing"
     cleanup = cleanup_listing_archives(listing_root)
@@ -311,7 +317,7 @@ def main() -> int:
 
     manifest = {
         "run_type": f"mmkt_step01_listing_{args.sort}",
-        "created_at": crawl_dt,
+        "created_at": collected_at.strftime("%Y-%m-%d %H:%M:%S"),
         "batch_id": run_meta["batch_id"],
         "calendar_week": run_meta["calendar_week"],
         "base_url": base_url,

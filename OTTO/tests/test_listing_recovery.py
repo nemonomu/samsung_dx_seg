@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import sys
+import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
@@ -14,6 +18,20 @@ if str(OTTO_ROOT) not in sys.path:
     sys.path.insert(0, str(OTTO_ROOT))
 
 from common import listing  # noqa: E402
+from common.io_util import read_csv  # noqa: E402
+
+
+def topseller_html(offset, cards, has_next=False):
+    tiles = "".join(
+        f'<div class="new-layout" data-qa="reptile-product-tile" data-list-position="{rank}" '
+        f'data-product-id="{pid}" data-variation-id="{vid}" {origin}>'
+        f'<a href="/p/item-{pid}/">Test TV</a></div>'
+        for rank, pid, vid, origin in cards
+    )
+    disabled = "" if has_next else " disabled"
+    return (f'<main data-qa="reptile-search-result" '
+            f'data-page=\'{{"sortiertnach":"topseller","o":"{offset}"}}\'>'
+            f'{tiles}<div data-qa="reptile-paging-next"><button{disabled}></button></div></main>').encode()
 
 
 def variation_ids_from_url(url: str) -> list[str]:
@@ -35,6 +53,185 @@ class StubListingFetchError(listing.ListingFetchError):
 
 class OttoListingRecoveryTests(unittest.TestCase):
     REFERER = "https://www.otto.de/suche/fernseher/"
+
+    def test_api_fallback_after_screen_request_fails(self):
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        error = listing.ListingFetchError("https://www.otto.de/", status=503)
+        api = {"intents": [{"intent": "ranked", "products": [
+            {"id": "123", "bestVariationId": "v1", "name": "Test TV", "variationPath": "/p/item-123/"}]}]}
+        def fetch(url, *args, **kwargs):
+            if url.startswith(listing.EVERGLADES_URL):
+                return api, {"http_status": 200}
+            return [{"variationId": "v1"}], {"http_status": 200}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(listing, "ensure_dirs", return_value=out), \
+                    patch.object(listing, "fetch_topseller_page", side_effect=error), \
+                    patch.object(listing, "fetch_json", side_effect=fetch), \
+                    patch.object(listing, "LISTING_PAGES_TO_COLLECT", 1), \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+            rows = read_csv(out / "otto_listing_topseller_rows.csv")
+        self.assertEqual([(r["source"], r["variation_id"]) for r in rows], [("topseller_api_fallback", "v1")])
+        self.assertEqual(manifest["status"], "completed_with_warnings")
+        self.assertEqual(manifest["listing_source"], "topseller_api_fallback")
+        self.assertEqual(manifest["listing_pages_collected"], 1)
+        self.assertTrue(any("final fallback" in w for w in manifest["listing_warnings"]))
+
+    def test_api_fallback_keeps_ranked_and_sponsored_and_partial_page(self):
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        api = {"intents": [
+            {"intent": "ranked", "products": [{"id": "1", "bestVariationId": "v1", "name": "TV 1"},
+                                               {"id": "2", "bestVariationId": "v2", "name": "TV 2"}]},
+            {"intent": "sponsored", "products": [{"id": "3", "bestVariationId": "v3", "name": "TV 3"}]},
+        ]}
+        offsets = []
+        def fetch(url, *args, **kwargs):
+            if url.startswith(listing.EVERGLADES_URL):
+                offsets.append(int(parse_qs(urlsplit(url).query)["ranked.offset"][0]))
+                if len(offsets) == 2:
+                    raise listing.ListingFetchError(url, status=503)
+                return api, {"http_status": 200}
+            return [{"variationId": vid} for vid in ("v1", "v2", "v3")], {"http_status": 200}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(listing, "ensure_dirs", return_value=out), \
+                    patch.object(listing, "fetch_topseller_page", side_effect=listing.ListingFetchError("https://www.otto.de/", status=503)), \
+                    patch.object(listing, "fetch_json", side_effect=fetch), \
+                    patch.object(listing, "LISTING_PAGES_TO_COLLECT", 2), \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+            rows = read_csv(out / "otto_listing_topseller_rows.csv")
+        self.assertEqual(offsets, [0, 2])
+        self.assertEqual([(r["variation_id"], r["exposure_type"]) for r in rows],
+                         [("v1", "organic"), ("v2", "organic"), ("v3", "sponsored")])
+        self.assertTrue(all(not r.get("display_rank") for r in rows))
+        self.assertTrue(any("fallback page 2" in w for w in manifest["listing_warnings"]))
+
+    def test_later_page_http_failure_keeps_earlier_products(self):
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        row = {"display_rank": 1, "product_id": "a", "variation_id": "v1",
+               "exposure_type": "organic", "retailer_sku_name": "Test TV"}
+        error = listing.ListingFetchError("https://www.otto.de/", status=503)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(listing, "ensure_dirs", return_value=out), \
+                    patch.object(listing, "fetch_topseller_page", side_effect=[(([row], True), {}), error]), \
+                    patch.object(listing, "fetch_json", return_value=([{"variationId": "v1"}], {"http_status": 200})), \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+            saved = read_csv(out / "otto_listing_topseller_rows.csv")
+        self.assertEqual([r["variation_id"] for r in saved], ["v1"])
+        self.assertEqual(manifest["status"], "completed_with_warnings")
+        self.assertTrue(any("HTTP 503" in warning for warning in manifest["listing_warnings"]))
+
+    def test_empty_or_unrecognized_page_is_retried(self):
+        for html in (b"<html></html>", topseller_html(0, [])):
+            with self.subTest(html=html):
+                rows, retry = listing.parse_topseller_page(html, 0)
+                self.assertEqual(rows, [])
+                self.assertTrue(retry)
+
+    def test_sponsored_only_page_warns_and_retries_without_stopping(self):
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        ad = {"display_rank": 1, "product_id": "a", "variation_id": "v1",
+              "exposure_type": "sponsored", "retailer_sku_name": "Test TV"}
+        organic = {"display_rank": 2, "product_id": "b", "variation_id": "v2",
+                   "exposure_type": "organic", "retailer_sku_name": "Test TV"}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(listing, "ensure_dirs", return_value=Path(directory)), \
+                    patch.object(listing, "fetch_topseller_page", side_effect=[(([ad], True), {}), (([organic], False), {})]) as pages, \
+                    patch.object(listing, "fetch_json", return_value=([], {"http_status": 200})), \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+        self.assertEqual(pages.call_count, 2)
+        self.assertEqual(manifest["listing_rows"], 2)
+        self.assertTrue(any("cannot advance" in warning for warning in manifest["listing_warnings"]))
+
+    def test_run_uses_display_positions_and_advances_by_organic_cards(self):
+        ad = 'data-origin="sponsored"'
+        pages = {
+            0: topseller_html(0, [(1, "a", "v1", ""), (2, "b", "v2", ad),
+                                  (3, "c", "v3", ad), (4, "d", "v4", "")], has_next=True),
+            2: topseller_html(2, [(5, "b", "v2", ""), (6, "e", "v5", ad)]),
+        }
+        offsets = []
+
+        def fetch(request, **kwargs):
+            query = parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(query["sortiertnach"], ["topseller"])
+            self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+            offset = int(query["o"][0])
+            offsets.append(offset)
+            return nullcontext(SimpleNamespace(read=lambda: gzip.compress(pages[offset]), status=200,
+                                               geturl=lambda: request.full_url,
+                                               headers={"Content-Encoding": "gzip"}))
+
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(listing, "ensure_dirs", return_value=out), \
+                    patch.object(listing, "urlopen", side_effect=fetch), \
+                    patch.object(listing, "fetch_json", return_value=([], {"http_status": 200})) as details, \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+            rows = read_csv(out / "otto_listing_topseller_rows.csv")
+        self.assertEqual("completed_with_warnings", manifest["status"])
+        self.assertTrue(manifest["success"])
+        self.assertFalse(manifest["crocotile_complete"])
+        self.assertEqual(["v1", "v2", "v3", "v4", "v5"], manifest["crocotile_failed_ids"])
+        self.assertEqual(offsets, [0, 2])
+        self.assertEqual([(row["display_rank"], row["variation_id"], row["sku_status"]) for row in rows],
+                         [("1", "v1", ""), ("2", "v2", "Sponsored"), ("3", "v3", "Sponsored"),
+                          ("4", "v4", ""), ("5", "v2", ""), ("6", "v5", "Sponsored")])
+        self.assertTrue(rows[4]["product_url"].endswith("?variationId=v2"))
+        self.assertEqual(variation_ids_from_url(details.call_args.args[0]), ["v1", "v2", "v3", "v4", "v5"])
+
+    def test_topseller_logs_position_and_offset_issues_and_keeps_cards(self):
+        html = topseller_html(0, [(1, "a", "v1", "")])
+        with patch("builtins.print") as warning:
+            rows, _ = listing.parse_topseller_page(html, 109)
+            self.assertEqual(rows[0]["variation_id"], "v1")
+            rows, _ = listing.parse_topseller_page(html.replace(b'data-list-position="1"', b''), 0)
+            self.assertEqual(rows[0]["variation_id"], "v1")
+            self.assertIsNone(rows[0]["display_rank"])
+        self.assertGreaterEqual(warning.call_count, 2)
+
+    def test_unexpected_option_is_reported_but_requested_option_is_kept(self):
+        cfg = SimpleNamespace(PRODUCT="TV", SUCHBEGRIFF="fernseher", WARMUP_LISTING_URL=self.REFERER)
+        page_rows = [{"display_rank": 1, "product_id": "p", "variation_id": "v1",
+                      "exposure_type": "organic", "retailer_sku_name": "Test TV"}]
+        response = [{"variationId": "v1", "price": {"retailPrice": 100}}, {"variationId": "other"}]
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(listing, "ensure_dirs", return_value=out), \
+                    patch.object(listing, "fetch_topseller_page", return_value=((page_rows, False), {})), \
+                    patch.object(listing, "fetch_json", return_value=(response, {"http_status": 200})), \
+                    patch.object(listing, "REQUEST_SLEEP", 0), \
+                    patch.object(listing, "sticker_diagnostics", return_value={"unknown_image_count": 0}):
+                manifest = listing.run(cfg)
+            rows = read_csv(out / "otto_listing_topseller_rows.csv")
+        self.assertTrue(manifest["success"])
+        self.assertTrue(manifest["crocotile_complete"])
+        self.assertEqual("completed_with_warnings", manifest["status"])
+        self.assertEqual(["other"], manifest["crocotile_response_anomalies"][0]["unexpected_ids"])
+        self.assertTrue(rows[0]["final_sku_price"])
+
+    def test_missing_next_control_logs_and_attempts_next_page(self):
+        html = topseller_html(0, [(1, "a", "v1", "")])
+        html = html.replace(b'reptile-paging-next', b'renamed-pager')
+        with patch("builtins.print") as warning:
+            rows, has_next = listing.parse_topseller_page(html, 0)
+        self.assertTrue(has_next)
+        self.assertEqual(rows[0]["variation_id"], "v1")
+        warning.assert_called()
+        last = html.replace(b'renamed-pager', b'reptile-paging-current')
+        self.assertFalse(listing.parse_topseller_page(last, 0)[1])
 
     def assert_diagnostic_shape(self, diagnostic: dict[str, object]) -> None:
         self.assertTrue(
@@ -100,6 +297,26 @@ class OttoListingRecoveryTests(unittest.TestCase):
         for diagnostic in diagnostics:
             self.assert_diagnostic_shape(diagnostic)
 
+    def test_crocotile_rejects_incomplete_and_ambiguous_success_responses(self) -> None:
+        cases = (
+            ([{"variationId": "a"}], ["a"], ["b"]),
+            ([], [], ["a", "b"]),
+            ([{"variationId": "a"}, {"variationId": "a"}], ["a", "a"], ["b"]),
+            ([{"variationId": "a"}, {"variationId": "x"}], ["a"], ["b"]),
+            ([{"variationId": "a"}, {"variationId": "b"}, {"variationId": "x"}], ["a", "b"], []),
+            ([{"variationId": "a"}, None, {"variationId": "b"}], ["a", "b"], []),
+        )
+        for response, valid, failed in cases:
+            with self.subTest(response=response), patch.object(listing, "fetch_json", return_value=(response, {"http_status": 200})):
+                diagnostics = []
+                items, failed_ids = listing.fetch_crocotile_batch(["a", "b"], self.REFERER, diagnostics)
+                self.assertEqual(valid, [item["variationId"] for item in items])
+                self.assertEqual(failed, failed_ids)
+                self.assertNotEqual("success", diagnostics[-1]["outcome"])
+                self.assertEqual(["x"] if {"variationId": "x"} in response else [],
+                                 diagnostics[-1]["unexpected_ids"])
+                self.assertEqual(1 if None in response else 0, diagnostics[-1]["invalid_rows"])
+
     def test_crocotile_isolates_bad_singleton_without_losing_good_ids(self) -> None:
         ids = ["good-1", "bad", "good-2", "good-3"]
         requested_batches: list[list[str]] = []
@@ -153,45 +370,22 @@ class OttoListingRecoveryTests(unittest.TestCase):
             SUCHBEGRIFF = "fernseher"
             WARMUP_LISTING_URL = "https://www.otto.de/suche/fernseher/"
 
-        everglades_payload = {
-            "intents": [
-                {
-                    "intent": "ranked",
-                    "products": [
-                        {
-                            "id": "product-v1",
-                            "bestVariationId": "v1",
-                            "variationPath": "/p/example/product-v1/",
-                            "name": "Example TV",
-                        }
-                    ],
-                }
-            ]
-        }
+        page_rows = [{"display_rank": 1, "product_id": "product-v1", "variation_id": "v1",
+                      "exposure_type": "organic", "retailer_sku_name": "Example TV"}]
         crocotile_error = listing.ListingFetchError(
             f"{listing.CROCOTILE_URL}?variationIds=v1",
             status=503,
             body=b'{"message":"crocotile upstream maintenance"}',
         )
 
-        def fake_fetch(url: str, _referer: str, **_kwargs):
-            if url.startswith(listing.EVERGLADES_URL):
-                return everglades_payload, {
-                    "http_status": 200,
-                    "body_bytes": 100,
-                    "elapsed_seconds": 0.01,
-                }
-            raise crocotile_error
-
         output = OTTO_ROOT / "tests" / "_tmp_listing_recovery_output"
         self.assertFalse(output.exists(), f"test output path already exists: {output}")
         output.mkdir()
         try:
             with patch.object(listing, "ensure_dirs", return_value=output), \
-                    patch.object(listing, "fetch_json", side_effect=fake_fetch), \
+                    patch.object(listing, "fetch_topseller_page", return_value=((page_rows, False), {"http_status": 200})), \
+                    patch.object(listing, "fetch_json", side_effect=crocotile_error), \
                     patch.object(listing, "LISTING_PAGES_TO_COLLECT", 1), \
-                    patch.object(listing, "LISTING_POSITIONS_PER_PAGE", 1), \
-                    patch.object(listing, "SPONSORED_SLOT_POSITIONS", ()), \
                     patch.object(listing, "CROCOTILE_BATCH_SIZE", 4), \
                     patch.object(listing, "REQUEST_SLEEP", 0), \
                     patch("sys.stdout", new=io.StringIO()), \

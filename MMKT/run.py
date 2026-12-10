@@ -15,6 +15,7 @@ import argparse
 import os
 import subprocess
 import sys
+from datetime import datetime
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,6 +47,9 @@ def main() -> int:
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
     P = ["--product", args.product]
     T = args.transport
+    # Main and BSR collected together belong to the same batch.
+    batch = (["--batch-id", datetime.now().strftime("m_%Y%m%d_%H%M%S")]
+             if {"listing", "bsr"}.issubset(steps) else [])
     failures: list[tuple[str, int]] = []
 
     def run_selected(label: str, mod: str, *step_args: str) -> None:
@@ -55,10 +59,10 @@ def main() -> int:
 
     if "listing" in steps:
         extra = ["--target", str(args.target)] if args.target else []
-        run_selected("listing", "common.listing", *P, "--transport", T, "--sleep", "0", *extra)
+        run_selected("listing", "common.listing", *P, "--transport", T, "--sleep", "0", *batch, *extra)
     if "bsr" in steps:
         run_selected("bsr", "common.listing", *P, "--sort", "bsr", "--target", str(args.bsr_target),
-                     "--transport", T, "--sleep", "0")
+                     "--transport", T, "--sleep", "0", *batch)
     if "detail" in steps:
         extra = ["--resume"] if args.resume else []
         run_selected("detail", "common.pdp_detail", *P, "--transport", T,
@@ -73,7 +77,9 @@ def main() -> int:
     elif "db" in steps:
         print("[run] DB insert skipped because listing/BSR/full output failed.", flush=True)
     if "notify" in steps:
-        run_selected("notify", "common.notify", *P)
+        failed_output = [(label, code) for label, code in failures if label in {"listing", "bsr", "full", "db"}]
+        report_args = ["--pipeline-error", ", ".join(f"{label}={code}" for label, code in failed_output)] if failed_output else []
+        run_selected("notify", "common.notify", *P, *report_args)
 
     if failures:
         summary = ", ".join(f"{label}={code}" for label, code in failures)

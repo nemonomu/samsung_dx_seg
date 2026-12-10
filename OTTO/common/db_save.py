@@ -1,8 +1,7 @@
 """Step14 (shared): load a category's full output into its DB table (PostgreSQL).
 
-Batch-replace by batch_id + account_name; inserts only columns present in the table;
-empty -> NULL. If the target table does not exist (REF/LDY not created yet), it
-auto-skips as a dry-run instead of failing.
+Insert rows using columns present in the table; empty values become NULL.
+Missing tables are reported as skipped; existing rows are never deleted.
 """
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ def _as_int(value):
         if value in ("", None):
             return None
         return int(float(str(value).replace(",", "").strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -53,9 +52,21 @@ def run(cfg, *, dry_run: bool | None = None) -> dict[str, Any]:
     if dry_run is None:
         dry_run = os.getenv("OTTO_DB_DRY_RUN", "0").strip().lower() in {"1", "true", "yes", "y"}
     batch_ids = sorted({(r.get("batch_id") or "").strip() for r in rows if (r.get("batch_id") or "").strip()})
+    # Completion-event counts must not stop loading when a rank is invalid.
+    ranks = {name: [_as_int(r.get(name)) for r in rows] for name in ("main_rank", "bsr_rank")}
     manifest: dict[str, Any] = {
         "run_type": "db_save", "product": cfg.PRODUCT, "schema": schema, "table": table,
         "account_name": cfg.ACCOUNT_NAME, "csv_rows": len(rows), "batch_ids": batch_ids,
+        "missing_batch_rows": sum(not str(r.get("batch_id") or "").strip() for r in rows),
+        "scope_mismatch_rows": sum(str(r.get("account_name") or "").strip() != cfg.ACCOUNT_NAME
+                                   or str(r.get("product") or "").strip() != cfg.PRODUCT
+                                   or str(r.get("country") or "").strip() != getattr(cfg, "COUNTRY", None) for r in rows),
+        "main_ranked_rows": sum(isinstance(rank, int) and rank > 0 for rank in ranks["main_rank"]),
+        "bsr_ranked_rows": sum(isinstance(rank, int) and rank > 0 for rank in ranks["bsr_rank"]),
+        "main_unique_ranks": len({rank for rank in ranks["main_rank"] if isinstance(rank, int) and rank > 0}),
+        "bsr_unique_ranks": len({rank for rank in ranks["bsr_rank"] if isinstance(rank, int) and rank > 0}),
+        "main_ranks": sorted({rank for rank in ranks["main_rank"] if isinstance(rank, int) and rank > 0}),
+        "bsr_ranks": sorted({rank for rank in ranks["bsr_rank"] if isinstance(rank, int) and rank > 0}),
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 
@@ -94,7 +105,6 @@ def run(cfg, *, dry_run: bool | None = None) -> dict[str, Any]:
                 columns = cur.fetchall()
                 existing = [r[0] for r in columns]
                 if not existing:
-                    # table not created yet (REF/LDY) -> graceful skip
                     manifest.update(success=True, dry_run=True, skipped=True, reason=f"table {schema}.{table} not found")
                     write_json(out / "step14_db_save_manifest.json", manifest)
                     print(f"[db/{cfg.PRODUCT}] table {schema}.{table} not found -> skipped (dry-run)")

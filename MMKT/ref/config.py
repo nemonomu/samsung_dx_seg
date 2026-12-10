@@ -52,15 +52,13 @@ def _norm_liters(raw: str) -> str | None:
     return f"{int(val)}L" if val == int(val) else f"{val}L"
 
 
-def _ref_capacity(features: dict[str, str]) -> str | None:
-    """Fridge (cooling) compartment volume — PDP feature 'Rauminhalt der
-    Kühlfächer' (per user). Falls back to Gesamtrauminhalt; skips zero/blank
-    values (some marketplace listings report 0.0)."""
-    for key in ("Rauminhalt der Kühlfächer", "Gesamtrauminhalt"):
-        v = _norm_liters(text_clean(features.get(key)))
-        if v:
-            return v
-    return None
+def _ref_capacity(features: dict[str, str], name: str | None) -> str | None:
+    """Prefer the explicit cooling compartment capacity over total volume."""
+    return (
+        _norm_liters(text_clean(features.get("Rauminhalt der Kühlfächer")))
+        or _capacity_from_name(name)
+        or _norm_liters(text_clean(features.get("Gesamtrauminhalt")))
+    )
 
 
 _NAME_LITER = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:l|liter)\b", re.I)
@@ -117,7 +115,7 @@ _REF_TYPE_EXCLUDE_TOKENS = (
     "kuehlvitrine", "displayrefrigerator", "refrigerateddisplaycase",
     "kuehlbox", "coolerbox", "coolbox",
 )
-_REF_TYPE_EXCLUDE_EXACT = {"freezer", "chestfreezer", "uprightfreezer"}
+_REF_TYPE_EXCLUDE_EXACT = {"freezer", "chestfreezer", "uprightfreezer", "gefrierbox"}
 
 
 def _excluded_type(value: str | None) -> bool:
@@ -236,11 +234,13 @@ def extract_pdp_spec(features: dict[str, str], name: str | None = None) -> dict[
                or _translate_type(raw_feature_type))
     result = {
         "ref_refrigerator_type": typ,
-        "ref_capacity": _capacity_from_name(name) or _ref_capacity(features),
+        "ref_capacity": _ref_capacity(features, name),
     }
     # A non-empty but excluded/unknown source type is a deliberate policy NULL,
     # not a failed parse. Keep that distinction in the internal detail row so
     # step02 does not issue an unnecessary SSR request or refetch it on resume.
     if typ is None and (excluded or raw_feature_type):
         result[PRIMARY_SPEC_EXPECTED_NULL] = True
+    if _type_key(raw_feature_type) == "gefrierbox":
+        result["_ref_type_gefrierbox"] = True
     return result

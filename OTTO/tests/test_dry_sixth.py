@@ -159,7 +159,8 @@ class SixthComparisonTests(base.Offline):
         self.assertEqual([r['sku'] for r in rows], ['GOOD' + str(i).zfill(4) for i in range(1, 11)])
         self.assertEqual([r['capacity'] for r in rows], ['9 kg'] * 10)
         self.assertEqual([r['main_rank'] for r in rows], list(range(1, 11)))
-        self.assertEqual([r['count_of_reviews'] for r in rows], [r['count_of_star_ratings'] for r in rows])
+        self.assertTrue(all(r['count_of_reviews'] == 123 for r in rows))
+        self.assertTrue(all(r['count_of_star_ratings'] == 123 for r in rows))
         self.assertFalse(any(call[0] == 'pdf' for call in source.calls))
         self.assertEqual(sum(call[0] == 'rating' for call in source.calls), 10)
 
@@ -358,7 +359,8 @@ class FollowupSummaryTests(base.Offline):
         for recovered,fail in (({},False),({'Bauart':'Freistehend'},False),({},True)):
             with self.subTest(recovered=recovered,fail=fail):
                 c,source,log,fetch=self.scenario(recovered=recovered,fail=fail)
-                with patch.object(c,'fetch',side_effect=fetch):rows,run=self.run_pipeline(c,log,6)
+                with patch.object(c,'fetch',side_effect=fetch), patch.object(c,'pdp',return_value={}):
+                    rows,run=self.run_pipeline(c,log,6)
                 self.assertEqual(run['counts']['supplemented_items'],0)
                 self.assertIsNone(rows[-1]['loading_type'])
                 self.assertEqual(run['counts']['request_error_items'],int(fail))

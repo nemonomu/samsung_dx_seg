@@ -28,6 +28,17 @@ TEXT_TRANSLATIONS = {
     "Technik Highlight": "Tech highlight",
     "Läuft mit Powerbank": "Runs on power bank",
     "Gratis Versand": "Free shipping",
+    # Retain additional seller labels from the SEG main working copy.
+    "Black Friday Deal": "Black Friday Deal",
+    "Nur Online": "Online only",
+    "Altgeräterücknahme": "Old appliance take-back",
+    "Lieferung bis Wunschort": "Delivery to preferred location",
+    "Versandkostenfrei": "Free shipping",
+    "No-Frost-Technologie": "No-frost technology",
+    "Smarter mit KI": "Smarter with AI",
+    "Wasserspender": "Water dispenser",
+    "Für Geschäftskunden": "For business customers",
+    "Inverter-Kompressor": "Inverter compressor",
 }
 
 
@@ -44,6 +55,7 @@ _PATTERNS = (
     (rf"({_NUMBER}\s*%) (?:Finanzierung|financing)", "{0} financing"),
     (rf"({_NUMBER}\s*(?:€|%)) (?:Rabatt|discount)", "{0} discount"),
     (rf"(?:Bis zu|Up to) ({_NUMBER}\s*(?:€|%)) (?:Rabatt|discount)", "Up to {0} discount"),
+    (rf"({_NUMBER}\s*€) Cashback", "{0} cashback"),
 )
 
 

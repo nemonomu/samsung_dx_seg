@@ -2,7 +2,7 @@
 
 For each target: category spec fields (cfg.extract_spec from datasheet/listing),
 similar products (reco-core API), reviews (direct review page). Optionally supplements
-PDP-only fields (cfg.PDP_SUPPLEMENT_FIELDS, e.g. LDY Bauart) via a ZenRows browser.
+PDP-only fields (cfg.PDP_SUPPLEMENT_FIELDS, e.g. TV HDR power) via a ZenRows browser.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from common import datasheet, raw_html
@@ -37,6 +38,7 @@ SUMMARY_UI_TEXT = (
 )
 QA_FILL_WARN = 0.90  # spec-field fill rate below this logs a loud [QA][WARN] (advisory only)
 from common.reco import fetch_similar_product_names
+
 
 BASE_HEAD = [
     "account_name", "product", "country", "page_type", "crawl_strdatetime", "calendar_week", "batch_id",
@@ -351,7 +353,6 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
             ctx = cfg.prepare_context()
 
     session = None
-
     def ensure_pdp_session():
         nonlocal session
         if pdp_supplement != "zenrows":
@@ -360,11 +361,19 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
             from common.browser import BrowserSession
             # Lazy and bounded: only rows with missing spec/PDP supplement fields pay the
             # ZenRows browser cost. One warmed browser is then reused for the run.
-            session = BrowserSession(
+            candidate = BrowserSession(
                 mode="zenrows", proxy_country=proxy_country, warmup_listing_url=cfg.WARMUP_LISTING_URL,
                 nav_timeout_ms=90000, detail_wait_ms=20000, settle_ms=3000, max_attempts=2, retry_backoff_ms=4000,
             )
-            session.open()
+            try:
+                candidate.open()
+            except BaseException:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+                raise
+            session = candidate
             print(f"[full/{cfg.PRODUCT}] pdp supplement warmup={session.warmup_status}", flush=True)
         return session
 
@@ -377,11 +386,13 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
             if cfg.USE_DATASHEET and (target.get("energy_datasheet_uri") or "").strip():
                 body, ds_status, _ = datasheet.fetch_datasheet_bytes(target["energy_datasheet_uri"], timeout)
                 ds = datasheet.parse(body)
-            # sku first: datasheet Modellkennung, then a category hook (e.g. /vergleich/
-            # Modellbezeichnung), then the name-token heuristic. Passed to extract_spec so
-            # spec extractors can reuse it (e.g. TV model-aware source parsing).
-            ctx_sku = cfg.extract_sku(target, ds, ctx) if hasattr(cfg, "extract_sku") else None
-            sku = first(ds.get("sku") if ds else None, ctx_sku, sku_from_name(target.get("retailer_sku_name")))
+            # Categories with shared datasheets can resolve the selected option before title fallback.
+            if hasattr(cfg, "resolve_sku"):
+                source_sku = cfg.resolve_sku(target, ds, ctx)
+            else:
+                ctx_sku = cfg.extract_sku(target, ds, ctx) if hasattr(cfg, "extract_sku") else None
+                source_sku = first(ds.get("sku") if ds else None, ctx_sku)
+            sku = first(source_sku, sku_from_name(target.get("retailer_sku_name")))
             spec = cfg.extract_spec(target, ds, ctx, sku=sku)
             if apply_ref_type_policy(spec):
                 spec["_policy_null_fields"] = sorted(_policy_null_fields(spec) | {"ref_refrigerator_type"})
@@ -426,7 +437,7 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
                         pdp = active_session.fetch_pdp(target.get("product_url"))
                         pdp_status = pdp.get("status")
                         pdp_nav_status = pdp.get("nav_status")
-                        pdp_error = pdp.get("error")
+                        pdp_error = "pdp_fetch_error" if pdp.get("error") else None
                         pdp_attempts = pdp.get("attempts") or 0
                         pdp_elapsed_seconds = pdp.get("elapsed_seconds")
                         pdp_final_url = pdp.get("final_url")
@@ -438,7 +449,36 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
                             raw_html.save(f"pdp_{pid}", pdp_body)  # opt-in audit copy (OTTO_SAVE_HTML)
                         if pdp.get("detail_present"):
                             soup = BeautifulSoup(pdp_body.decode("utf-8", errors="replace"), "lxml")
-                            pdp_spec = cfg.extract_pdp_spec(soup)
+                            if cfg.PRODUCT in {"TV", "LDY"}:
+                                # The requested URL can retain its variationId even when OTTO renders another option.
+                                frames = soup.select(".pdp-frame" if cfg.PRODUCT == "LDY" else ".pdp-frame[data-variation-id]")
+                                frame = frames[0] if frames else None
+                                expected = (target.get("variation_id") or "").strip()
+                                if not expected or frame is None or not frame.get("data-variation-id") or (cfg.PRODUCT == "LDY" and len(frames) != 1):
+                                    pdp_failure_reason = "variation_id_unverified"
+                                elif frame["data-variation-id"] != expected:
+                                    pdp_failure_reason = "variation_id_mismatch"
+                                else:
+                                    if cfg.PRODUCT == "LDY":
+                                        expected_product = (target.get("product_id") or "").strip()
+                                        actual_product = str(frame.get("data-product-id") or "").strip()
+                                        canonicals = soup.select('link[rel="canonical"][href]')
+                                        canonical = urlsplit(canonicals[0]["href"]) if len(canonicals) == 1 else None
+                                        alias = (bool(re.fullmatch(r"C\d+", expected_product))
+                                                 and actual_product == expected_product[1:]
+                                                 and canonical is not None
+                                                 and canonical.hostname == "www.otto.de"
+                                                 and canonical.path.rstrip("/").endswith("-" + expected_product))
+                                        if not expected_product or not actual_product:
+                                            pdp_failure_reason = "product_id_unverified"
+                                        elif actual_product != expected_product and not alias:
+                                            pdp_failure_reason = "product_id_mismatch"
+                                    soup = frame.select_one(".pdp_details__characteristics-html")
+                                    if soup is None and not pdp_failure_reason:
+                                        pdp_failure_reason = "characteristics_not_present"
+                            pdp_spec = {} if pdp_failure_reason else (
+                                cfg.extract_pdp_spec(soup, target=target, ctx=ctx) if cfg.PRODUCT == "LDY"
+                                else cfg.extract_pdp_spec(soup))
                             apply_ref_type_policy(pdp_spec)
                             for key in pdp_target_fields:
                                 value = pdp_spec.get(key)
@@ -447,15 +487,19 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
                                 if not has_value(spec.get(key)):
                                     pdp_recovered_fields.append(key)
                                 spec[key] = value
+                            conflicts = [field for field in pdp_spec.get("_pdp_conflict_fields", [])
+                                         if field in pdp_target_fields]
+                            if conflicts:
+                                pdp_failure_reason = "pdp_conflicting_characteristics:" + ",".join(conflicts)
                 except Exception as exc:  # noqa: BLE001
-                    pdp_error = type(exc).__name__ + ": " + str(exc)
+                    pdp_error = type(exc).__name__
                     print(f"[full/{cfg.PRODUCT}][WARN] pdp supplement failed rank={target.get('main_rank')} error={pdp_error}", flush=True)
                 missing_after_pdp = missing_spec_fields(spec, cfg)
                 remaining_pdp_fields = [
                     field for field in pdp_target_fields
                     if not has_value(spec.get(field))
                 ]
-                if remaining_pdp_fields:
+                if remaining_pdp_fields and pdp_failure_reason is None:
                     if pdp_error:
                         pdp_failure_reason = pdp_error
                     elif pdp_status != 200:
@@ -465,10 +509,14 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
                     else:
                         pdp_failure_reason = "no_allowed_fields_recovered"
 
+            if cfg.PRODUCT == "TV" and not has_value(spec.get("estimated_annual_electricity_use")):
+                if hasattr(cfg, "extract_power_fallback"):
+                    spec["estimated_annual_electricity_use"] = cfg.extract_power_fallback(target, ds, ctx, sku)
+
             # star rating: per-variation, from the review page ONLY (Kasada-free, matches
             # the actual product page). The crocotile listing aggregate over-counts (it is a
             # model-level number projected onto every variation tile), so it is NOT used.
-            # Missing/failed fields remain NULL. Only proven unrated pages yield 0.
+            # Missing/failed fields remain NULL; a proven empty review count is 0.
             count_reviews = review.get("rating_count")
             star_rating = review.get("average_rating")
             print(json.dumps({"event": "review_rating_final", "product": cfg.PRODUCT,
@@ -490,7 +538,8 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
                 "delivery_availability": target.get("delivery_availability"), "sku": sku,
                 "retailer_sku_name_similar": reco.get("retailer_sku_name_similar"),
                 "star_rating": star_rating,
-                "count_of_star_ratings": count_reviews, "count_of_reviews": count_reviews,
+                "count_of_star_ratings": count_reviews,
+                "count_of_reviews": count_reviews if count_reviews != 0 or review.get("rating_state") == "unrated" else None,
                 "recommendation_intent": review.get("recommendation_intent"),
                 "summarized_review_content": review.get("summarized_review_content") if REVIEW_SUMMARY_ENABLED else None,
                 "detailed_review_content": review.get("detailed_review_content"),
@@ -554,7 +603,7 @@ def run(cfg, *, limit: int = 0, start: int = 1, pdp_supplement: str = "zenrows",
     if low:
         print(f"[full/{cfg.PRODUCT}][QA][WARN] low coverage (<{QA_FILL_WARN:.0%}): " +
               ", ".join(f"{f}={fill_rate[f]:.1%}" for f in low) +
-              " - check /vergleich/, EPREL, PDP fallback or category throttling before trusting this batch", flush=True)
+              " - check field availability and PDP diagnostics before trusting this batch", flush=True)
     missing_spec_counts = {f: sum(1 for r in rows if not has_value(r.get(f))) for f in cfg.SPEC_FIELDS}
     rating_qa = {"checked": len(attempts),
                  **{state: sum(a["rating_state"] == state for a in attempts)

@@ -282,7 +282,7 @@ class ClientTests(Offline):
             self.assertEqual(fetch.call_count, 1)
             self.assertEqual(fetch.call_args.args[0], "https://www.otto.de/kundenbewertungen/100/")
 
-    def test_unrated_only_explicit_zero(self):
+    def test_unrated_without_score_uses_legacy_zero_average(self):
         c = client.Client(Log())
         body = '<div class="js_pdp_cr_sidebar__noReviewsText">Für diesen Artikel wurde noch keine Bewertung abgegeben.</div>'.encode()
         with patch.object(c, "fetch", return_value=(body, {"status": 200})):
@@ -482,6 +482,9 @@ class Source:
         self.calls.append(("pdf", uri, needed))
         return {"sku": "PDF900", "capacity": "9 kg"}
 
+    def pdp(self, target, needed, *, comparison_name=None):
+        return {}
+
     def rating(self, product_id):
         self.calls.append(("rating", product_id))
         return dict(average_rating="4.3", rating_count=123, rating_state="rated")
@@ -606,12 +609,14 @@ class PipelineTests(Offline):
             with self.assertRaisesRegex(config.DryError, "output_not_completed"):
                 storage.read_output(state["csv"])
 
-    def test_merged_ratings_preserve_equal_count_columns_in_csv(self):
+    def test_rating_count_is_also_saved_as_review_count_in_csv(self):
         cases = (
             ([rating_document()], ("4.3", "123", "rated")),
             ([rating_document(mean="0", count="0")], ("0.0", "0", "unrated")),
+            ([b'<div class="js_pdp_cr_sidebar__noReviewsText">F\xc3\xbcr diesen Artikel wurde noch keine Bewertung abgegeben.</div>'], ("0.0", "0", "unrated")),
             ([rating_document(count="bad")], ("4.3", "", "failed")),
             ([rating_document(mean="bad")], ("", "123", "failed")),
+            ([rating_document(mean="bad", count="0")], ("", "0", "failed")),
             ([rating_document(mean="bad", count="0"), rating_document(count="bad")], ("4.3", "", "failed")),
             ([rating_document(count="bad"), rating_document(mean="bad")], ("4.3", "123", "failed")),
         )
@@ -628,10 +633,26 @@ class PipelineTests(Offline):
                                                    database=MagicMock(return_value={"status": "loaded"}))
                 row = storage.read_output(state["csv"])[0][0]
                 self.assertEqual(row["star_rating"], expected[0])
-                self.assertEqual(row["count_of_reviews"], expected[1])
+                self.assertEqual(row["count_of_reviews"], "" if expected[1] == "0" and expected[2] == "failed" else expected[1])
                 self.assertEqual(row["count_of_star_ratings"], expected[1])
                 self.assertEqual(log.records[-1][1]["rating_state"], expected[2])
                 self.assertEqual(code, 2 if expected[2] == "failed" else 0)
+
+    def test_legacy_equal_review_counts_still_reload_unchanged(self):
+        with tempfile.TemporaryDirectory() as root, patch("sys.stdout", new=io.StringIO()):
+            db = MagicMock(return_value={"status": "loaded"})
+            _, state = pipeline.execute(limit=1, output_root=root,
+                                        client_factory=lambda e: Source([[target(1)]]), database=db)
+            rows, saved = storage.read_output(state["csv"])
+            rows[0]["count_of_reviews"] = rows[0]["count_of_star_ratings"]
+            storage.checkpoint(Path(state["csv"]).parent, rows, saved)
+            original = Path(state["csv"]).read_bytes()
+            no_client = MagicMock(side_effect=AssertionError("unexpected site request"))
+            code, _ = pipeline.execute(load_only=state["csv"], client_factory=no_client, database=db)
+            self.assertEqual(code, 0)
+            self.assertEqual(db.call_args.args[2][0]["count_of_reviews"], "123")
+            self.assertEqual(Path(state["csv"]).read_bytes(), original)
+            no_client.assert_not_called()
 
     def test_separate_tile_failures_continue_and_preserve_run_statistics(self):
         source = Source([[target(i) for i in range(1, 16)]])
@@ -716,6 +737,7 @@ class PipelineTests(Offline):
         requested = []
         def factory(events):
             real = client.Client(events)
+            real.pdp = MagicMock(return_value={})
             def fetch(url, endpoint, **kwargs):
                 requested.append((endpoint, url))
                 if endpoint == "listing":
@@ -796,6 +818,15 @@ class DatabaseTests(Offline):
                    batch_id="batch", product_url="https://www.otto.de/p/dryer-100/")
         return row
 
+    def test_database_preserves_distinct_nullable_review_and_rating_counts(self):
+        conn = FakeConnection()
+        rows = [dict(self.row(), count_of_reviews=None, count_of_star_ratings=123),
+                dict(self.row(), item="101", count_of_reviews=0, count_of_star_ratings=0)]
+        storage.database(config.DEFAULT_TABLE, Log(), rows, connector=lambda: conn)
+        cols = config.COLUMNS[1:]
+        self.assertEqual([(record[cols.index("count_of_reviews")], record[cols.index("count_of_star_ratings")])
+                          for record in conn.records], [(None, "123"), ("0", "0")])
+
     def test_preflight_insert_id_excluded_and_repeat_is_noop(self):
         conn = FakeConnection()
         self.assertEqual(storage.database(config.DEFAULT_TABLE, Log(), connector=lambda: conn)["status"], "preflight_ok")
@@ -832,6 +863,21 @@ class DatabaseTests(Offline):
     def test_numeric_price_null_and_capacity_contract(self):
         meta = dict(type="numeric", nullable=True, max_length=None)
         self.assertEqual(storage.typed("1.299,99 €", "final_sku_price", meta), Decimal("1299.99"))
+        for column in ("final_sku_price", "original_sku_price"):
+            for value, expected in (("1.299 €", "1299"), ("1.299", "1299"),
+                                    ("1.234.567 €", "1234567"), ("999 €", "999"),
+                                    ("1.299,99 €", "1299.99"), ("1299,00 €", "1299.00"),
+                                    ("12.99 €", "12.99"), ("299,– €", "299.00"), ("299,- €", "299.00")):
+                with self.subTest(column=column, value=value):
+                    self.assertEqual(storage.typed(value, column, meta), Decimal(expected))
+            self.assertIsNone(storage.typed(None, column, meta))
+            with self.assertRaises(config.DryError):
+                storage.typed("1.29.99 €", column, meta)
+            for invalid in ("1.29,99 EUR", "12.34.56,78 €", "12.34,56", "1.23.456,78",
+                            "-1.299,99 EUR", "-5", "12,9- EUR", "12,-9 EUR"):
+                with self.subTest(column=column, invalid=invalid), patch("builtins.print") as warning:
+                    self.assertIsInstance(storage.typed(invalid, column, meta), Decimal)
+                    warning.assert_called()
         self.assertEqual(storage.typed("-25%", "savings", meta), Decimal("-25"))
         self.assertIsNone(storage.typed("", "star_rating", meta))
         with self.assertRaises(config.DryError):
@@ -849,6 +895,20 @@ class DatabaseTests(Offline):
         conn.records[0] = tuple(values)
         repeat = storage.database(config.DEFAULT_TABLE, Log(), [row], connector=lambda: conn)
         self.assertEqual(repeat["duplicates"], 1)
+
+    def test_grouped_price_numeric_insert_and_repeat(self):
+        schema = [(c, "numeric" if c in {"final_sku_price", "original_sku_price"} else t,
+                   null, default, ident, length, gen)
+                  for c, t, null, default, ident, length, gen in schema_rows()]
+        conn = FakeConnection(schema=schema)
+        row = dict(self.row(), final_sku_price="1.299 €", original_sku_price="1.599,99 €")
+        result = storage.database(config.DEFAULT_TABLE, Log(), [row], connector=lambda: conn)
+        self.assertEqual(result["inserted"], 1)
+        columns = config.COLUMNS[1:]
+        self.assertEqual(conn.records[0][columns.index("final_sku_price")], Decimal("1299"))
+        self.assertEqual(conn.records[0][columns.index("original_sku_price")], Decimal("1599.99"))
+        self.assertEqual(storage.database(config.DEFAULT_TABLE, Log(), [row], connector=lambda: conn)["status"],
+                         "already_loaded")
 
 
 

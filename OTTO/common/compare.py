@@ -96,10 +96,19 @@ def _one_pass(ids: list[str], label: str, timeout: int, sleep: float, batch_size
 
 
 def _names_from_html(soup: BeautifulSoup, wanted: set[str]) -> dict[str, str]:
-    """{variation_id: longest product-name text} — the long name carries the subtitle
-    (e.g. '..., Frontlader, Inverter Motor, ...') used as a fallback when a structured
-    characteristic is blank."""
+    """Return the product name and subtitle for each requested variation."""
     out: dict[str, str] = {}
+    # A specification cell can be longer than the title and carries the same variation ID.
+    for link in soup.select('a[data-navigation="title"][data-variation-id]'):
+        vid = link["data-variation-id"]
+        name = _clean(link.get_text(" ", strip=True))
+        if vid in wanted and name:
+            out.setdefault(vid, name)
+
+    # Keep the legacy fallback for options without a marked title link.
+    missing = wanted - out.keys()
+    if not missing:
+        return out
     for node in soup.find_all(string=True):
         text = _clean(node)
         if not text or len(text) < 15:
@@ -111,7 +120,7 @@ def _names_from_html(soup: BeautifulSoup, wanted: set[str]) -> dict[str, str]:
             vid = anc.get("data-variation-id")
             if vid:
                 vid = str(vid)
-                if vid in wanted and len(text) > len(out.get(vid, "")):
+                if vid in missing and len(text) > len(out.get(vid, "")):
                     out[vid] = text
                 break
             anc = anc.parent
@@ -139,8 +148,8 @@ def characteristic_map(variation_ids: list[str], label: str, *, timeout: int = 4
 
     Keyed by each cell's own data-variation-id so a value always belongs to that SKU.
     Unresolved ids (transient empty responses) are re-queried for a few batched rounds,
-    then once per-id (batch=1, most reliable). Ids that stay empty are genuinely blank on
-    OTTO (e.g. Waschtrockner / accessories).
+    then once per-id (batch=1, most reliable). Values still missing after retries remain
+    unverified because the response may have failed.
     """
     ids = [str(v) for v in variation_ids if v]
     result = _one_pass(ids, label, timeout, sleep)
@@ -194,7 +203,7 @@ def characteristics_map(variation_ids: list[str], labels: list[str], *, timeout:
     per-id fetch, dropped in the batch), and the per-id pass is reliable. `required_any`
     groups an either/or intent (e.g. Gesamtrauminhalt OR Gesamtnutzinhalt) so a fridge that
     genuinely carries one is not endlessly retried for the other. Labels that stay missing
-    after the per-id pass are genuinely absent on OTTO."""
+    after the per-id pass remain unverified; a failed response can also leave them empty."""
     ids = list(dict.fromkeys(str(v).strip() for v in variation_ids if str(v or "").strip()))
     result = _multi_pass(ids, labels, timeout, sleep)
 
@@ -208,7 +217,7 @@ def characteristics_map(variation_ids: list[str], labels: list[str], *, timeout:
         # required_any (e.g. a capacity either/or group) drives only the cheap BATCHED
         # retries: an intermittently-dropped cell usually re-renders within a couple of
         # batched passes. It must NOT drive the per-id pass — that would fetch one page for
-        # every item that GENUINELY lacks the group (most fridges get capacity from the
+        # every item that lacks a confirmed group (most fridges get capacity from the
         # datasheet), which is prohibitively slow.
         if include_any and required_any and any(not any(_present(d.get(lbl)) for lbl in grp) for grp in required_any):
             return True
