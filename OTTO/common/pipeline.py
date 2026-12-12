@@ -5,7 +5,7 @@ import argparse
 import os
 from datetime import datetime, timezone
 
-from common import completion_event, db_save, full_output, listing, notify, schema, targets
+from common import completion_event, db_save, delivery_postprocess, full_output, listing, notify, schema, targets
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,6 +71,7 @@ def _run(cfg, args: argparse.Namespace, db_finished):
         evidence["targets"] = targets.run(cfg)
     if "full" in steps:
         evidence["full"] = full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement, detail_sleep=args.detail_sleep)
+        evidence["delivery"] = delivery_postprocess.run(cfg)
     if "db" in steps:
         # A DB failure (e.g. psycopg2 missing, connection error) must NOT skip the email:
         # log it loudly and continue so notify still runs.

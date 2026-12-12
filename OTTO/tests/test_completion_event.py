@@ -49,6 +49,7 @@ class CompletionEventTests(unittest.TestCase):
              patch.object(pipeline.listing, 'run', return_value=evidence['listing']), \
              patch.object(pipeline.targets, 'run', return_value=evidence['targets']), \
              patch.object(pipeline.full_output, 'run', return_value=evidence['full']), \
+             patch.object(pipeline.delivery_postprocess, 'run'), \
              patch.object(pipeline.db_save, 'run', return_value=evidence['db']), \
              patch.object(pipeline.notify, 'run'):
             self.assertEqual(pipeline.run(Config(), arguments()), 0)
@@ -115,6 +116,7 @@ class CompletionEventTests(unittest.TestCase):
              patch.object(pipeline.listing, 'run', return_value=evidence['listing']), \
              patch.object(pipeline.targets, 'run', return_value=evidence['targets']), \
              patch.object(pipeline.full_output, 'run', return_value=evidence['full']), \
+             patch.object(pipeline.delivery_postprocess, 'run'), \
              patch.object(pipeline.db_save, 'run', return_value=evidence['db']), \
              patch.object(pipeline.notify, 'run', side_effect=RuntimeError('notify failed')):
             with self.assertRaisesRegex(RuntimeError, 'notify failed'):
@@ -130,6 +132,7 @@ class CompletionEventTests(unittest.TestCase):
              patch.object(pipeline.listing, 'run', return_value=evidence['listing']), \
              patch.object(pipeline.targets, 'run', return_value=evidence['targets']), \
              patch.object(pipeline.full_output, 'run', return_value=evidence['full']), \
+             patch.object(pipeline.delivery_postprocess, 'run'), \
              patch.object(pipeline.db_save, 'run', side_effect=RuntimeError('commit outcome unknown')), \
              patch.object(pipeline.notify, 'run'):
             self.assertEqual(pipeline.run(Config(), arguments()), 1)
@@ -144,6 +147,7 @@ class CompletionEventTests(unittest.TestCase):
              patch.object(pipeline.listing, 'run', return_value=evidence['listing']), \
              patch.object(pipeline.targets, 'run', return_value=evidence['targets']), \
              patch.object(pipeline.full_output, 'run', return_value=evidence['full']), \
+             patch.object(pipeline.delivery_postprocess, 'run'), \
              patch.object(pipeline.db_save, 'run', return_value=evidence['db']) as save, \
              patch.object(pipeline.notify, 'run'), \
              patch.object(pipeline.completion_event, 'record', side_effect=OSError('disk full')), \
