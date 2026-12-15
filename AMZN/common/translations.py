@@ -10,6 +10,7 @@ _EURO = chr(8364)
 
 TRANSLATED_FIELDS = {
     "discount_type",
+    "sku_popularity",
     "sku_status",
     "delivery_availability",
     "fastest_delivery",
@@ -24,9 +25,36 @@ _DISCOUNT_TYPE_EXACT = {
     "limited time deal": "Limited time deal",
     "befristetes angebot": "Limited Time Offer",
     "zeitlich begrenztes angebot": "Limited Time Offer",
+    "black friday big deal": "Black Friday Big Deal",
+    "black friday deal": "Black Friday Deal",
+    "black-friday-angebot": "Black Friday Deal",
+    "black friday angebot": "Black Friday Deal",
+    "top black friday angebot": "Top Black Friday Deal",
+    "angebot stark nachgefragt": "High-Demand Deal",
+    "angebot des tages": "Deal of the Day",
+    "deal des tages": "Deal of the Day",
+    "blitzangebot": "Lightning Deal",
 }
 _DISCOUNT_TYPE_ENDS_IN_RE = re.compile(
     r"^(?:(?:angebot|offer)\s+)?(?:endet\s+in|ends\s+in)(?:\s+(.+))?$",
+    flags=re.IGNORECASE,
+)
+_DISCOUNT_TYPE_BLOCKED_RE = re.compile(
+    r"(?:coupon|gutschein|voucher|amazon(?:'|’)?s\s+choice|amazons\s+tipp|"
+    r"bestseller|sponsored|gesponsert|prime\s+exclusive|prime\s+exklusiv|"
+    r"top\s+offer|top\s+angebot|du\s+zahlst|you\s+pay)",
+    flags=re.IGNORECASE,
+)
+_DISCOUNT_TYPE_CURRENCY_RE = re.compile(
+    r"[€₹£$¥]|\b(?:EUR|USD|GBP|INR|JPY)\b",
+    flags=re.IGNORECASE,
+)
+_DISCOUNT_TYPE_LABEL_RE = re.compile(
+    r"(?<!\w)(?:deal|offer|sale|angebot|aktion)(?!\w)",
+    flags=re.IGNORECASE,
+)
+_DISCOUNT_TYPE_TIMER_TEMPLATE_RE = re.compile(
+    r"NO_OF_(?:HOURS|MINUTES|SECONDS)",
     flags=re.IGNORECASE,
 )
 _WEEKDAYS = {
@@ -55,6 +83,17 @@ _MONTHS = {
     "november": "November",
     "dezember": "December",
 }
+
+_READY_TO_SHIP_RE = re.compile(
+    r"\bversandbereit\s+in\s+(\d+)(?:\s*(?:[-–—]|\bbis\b)\s*(\d+))?\s+tag(?:e|en)?\b",
+    re.IGNORECASE,
+)
+_RELEASE_DATE_RE = re.compile(
+    rf"\bdieser\s+artikel\s+erscheint\s+am\s+"
+    rf"({'|'.join(dict.fromkeys(_MONTHS.values()))})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b"
+    rf"(?:,?\s+(\d{{4}})\b)?",
+    re.IGNORECASE,
+)
 
 _PHRASES = [
     (r"\bbefristetes\s+angebot\b", "Limited Time Offer"),
@@ -133,12 +172,12 @@ def _clean(value: Any) -> str | None:
 
 
 def normalize_discount_type(value: Any) -> str | None:
-    """Keep only the supported Amazon deal labels in canonical English.
+    """Return a canonical or safely preserved Amazon deal-badge label.
 
-    Amazon.de renders the same deal concepts in German, while coupon price
-    messages use separate text such as ``Du zahlst ... Coupon ...``.  Rejecting
-    everything outside this allowlist prevents coupon and popularity labels
-    from reaching JSONL/CSV/DB output even if an XPath becomes too broad.
+    Known German labels are translated to English. New deal-like labels are
+    preserved so seasonal names do not disappear, while coupons, popularity
+    badges, price messages, hidden timer templates, and other noisy values are
+    rejected at every output boundary that reuses this function.
     """
     text = _clean(value)
     if text is None:
@@ -146,11 +185,21 @@ def normalize_discount_type(value: Any) -> str | None:
     exact = _DISCOUNT_TYPE_EXACT.get(text.casefold())
     if exact:
         return exact
-    match = _DISCOUNT_TYPE_ENDS_IN_RE.fullmatch(text)
-    if not match:
+    if len(text) > 80:
         return None
-    timer = _clean(match.group(1))
-    return "Ends in" if timer is None else f"Ends in {timer}"
+    if _DISCOUNT_TYPE_BLOCKED_RE.search(text):
+        return None
+    if _DISCOUNT_TYPE_CURRENCY_RE.search(text) or re.search(r"\d\s*%", text):
+        return None
+    if _DISCOUNT_TYPE_TIMER_TEMPLATE_RE.search(text):
+        return None
+    match = _DISCOUNT_TYPE_ENDS_IN_RE.fullmatch(text)
+    if match:
+        timer = _clean(match.group(1))
+        return "Ends in" if timer is None else f"Ends in {timer}"
+    if _DISCOUNT_TYPE_LABEL_RE.search(text):
+        return text
+    return None
 
 
 def _replace_case_insensitive(text: str, pattern: str, repl: str) -> str:
@@ -255,6 +304,26 @@ def _translate_common(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
+def _translate_inventory_status(text: str) -> str:
+    def ready_to_ship(match: re.Match[str]) -> str:
+        start, end = match.groups()
+        if end is not None:
+            return f"Ready to ship in {start} to {end} days"
+        unit = "day" if int(start) == 1 else "days"
+        return f"Ready to ship in {start} {unit}"
+
+    def release_date(match: re.Match[str]) -> str:
+        month, day, year = match.groups()
+        date = f"{month.capitalize()} {int(day)}"
+        if year is not None:
+            date = f"{date}, {year}"
+        return f"This item will be released on {date}"
+
+    text = _translate_common(text)
+    text = _READY_TO_SHIP_RE.sub(ready_to_ship, text)
+    return _RELEASE_DATE_RE.sub(release_date, text)
+
+
 def classify_ref_refrigerator_type(value: Any, *, allow_weak_fact: bool = False) -> tuple[str, str | None]:
     """Return (valid|excluded|unknown, normalized refrigerator form)."""
     text = _clean(value)
@@ -324,13 +393,14 @@ def translate_field(field: str, value: Any) -> str | None:
     if field == "discount_type":
         return normalize_discount_type(text)
     if field == "sku_popularity":
-        normalized = re.sub(r"\s+", " ", text).strip()
-        folded = normalized.casefold()
+        folded = text.casefold()
         if "bestseller" in folded or "best seller" in folded:
             return "Bestseller"
         if "amazons tipp" in folded or "amazon's choice" in folded or "amazon\u2019s choice" in folded:
             return "Amazon's Choice"
-        return _translate_common(normalized)
+        return _translate_common(text)
+    if field == "inventory_status":
+        return _translate_inventory_status(text)
     if field == "screen_size":
         match = re.search(r"(\d+(?:[,.]\d+)?)\s*(?:zoll|inch(?:es)?|[\"\u201d])", text, flags=re.IGNORECASE)
         if match:
