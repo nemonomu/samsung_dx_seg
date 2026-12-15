@@ -117,6 +117,13 @@ def extract_single(root, selector: dict[str, str | None] | None, *, attr: str | 
     return None
 
 
+def extract_product_star_rating(driver) -> str | None:
+    label = extract_single(driver, {"xpath": '//*[@id="averageCustomerReviews"]//*[@id="acrPopover"]'}, attr="title")
+    match = re.fullmatch(r'\s*([0-5](?:[,.]\d+)?)\s+(?:von|out of)\s+5\s+(?:Sternen|stars)\s*', label or '', re.I)
+    rating = match.group(1).replace(",", ".") if match else None
+    return rating if rating and 0 < float(rating) <= 5 else None
+
+
 def extract_multi(root, selector: dict[str, str | None] | None, *, limit: int = 20) -> list[str]:
     selector = selector or {}
     values: list[str] = []
@@ -586,7 +593,8 @@ def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, produ
             else:
                 data[field] = siel_logging.SIMILAR_SEP.join(values) if values else None
             continue
-        value = extract_single(driver, selector, attr=ATTR_FIELDS.get(field))
+        value = (extract_product_star_rating(driver) if field == "star_rating" else None)
+        value = value or extract_single(driver, selector, attr=ATTR_FIELDS.get(field))
         if value:
             data[field] = normalize_field(field, value)
 
