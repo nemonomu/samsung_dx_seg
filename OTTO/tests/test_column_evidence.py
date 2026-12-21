@@ -19,7 +19,8 @@ class ColumnEvidenceTests(base.Offline):
         duplicate = dict(raw, variationId="v2")
         first, second = base.target(1), base.target(2)
         for row in (first, second):
-            row.update(display_rank=1, source="topseller_tilelist", exposure_type="organic")
+            row.update(display_rank=1, source="topseller_tilelist", exposure_type="organic",
+                       delivery_availability_raw="sofort lieferbar", delivery_availability="lieferbar")
         args = Namespace(only="listing,targets,full", limit=0, start=1,
                          pdp_supplement="none", detail_sleep=0)
         for product in ("TV", "REF", "LDY"):
@@ -47,6 +48,7 @@ class ColumnEvidenceTests(base.Offline):
                     with csv_path.open(encoding="utf-8-sig", newline="") as handle:
                         rows = list(csv.DictReader(handle))
                     self.assertEqual({row["batch_id"] for row in rows}, {archive["batch_id"]})
+                    self.assertEqual({row["delivery_availability"] for row in rows}, {"Immediately available"})
                     self.assertEqual({row["field"]: row["value"] for row in archive["observations"]},
                                      {"final_sku_price": "599,99 €", "original_sku_price": "899,99 €"})
                     self.assertTrue(all(obs["item"] == rows[0]["item"] and obs["item_option"] == "v1"

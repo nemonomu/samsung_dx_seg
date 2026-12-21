@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from collection_receipt import collection_attempt
 
-from common import completion_event, db_save, full_output, listing, notify, schema, targets
+from common import completion_event, db_save, delivery_postprocess, full_output, listing, notify, schema, targets
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,8 +89,14 @@ def _run(cfg, args: argparse.Namespace, db_finished):
         listing_result = evidence.get("listing") or {}
         fresh_listing = (listing_result.get("run_id") if listing_result.get("success") is True
                          and "targets" in steps and not evidence["targets"].get("warnings") else None)
+        pending_evidence = []
         evidence["full"] = full_output.run(cfg, limit=args.limit, start=args.start, pdp_supplement=args.pdp_supplement,
-                                          detail_sleep=args.detail_sleep, listing_run_id=fresh_listing)
+                                          detail_sleep=args.detail_sleep, listing_run_id=fresh_listing,
+                                          pending_evidence=pending_evidence)
+        evidence["delivery"] = delivery_postprocess.run(cfg)
+        # The archived digest must describe the final CSV after delivery translation.
+        for publication in pending_evidence:
+            full_output.column_evidence.publish(**publication)
     if "db" in steps:
         # A DB failure (e.g. psycopg2 missing, connection error) must NOT skip the email:
         # log it loudly and continue so notify still runs.
