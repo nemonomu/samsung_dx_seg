@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from common import listing
+from common import listing, listing_archive
 
 
 def _response(*, error: str | None, rows: list[dict], size: int) -> tuple[dict, list[dict]]:
@@ -53,9 +54,19 @@ class FakeSession:
 
 
 class MainListingRetryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        archive_root = patch.object(listing_archive, "AMZN_ROOT", self.root)
+        archive_root.start()
+        self.addCleanup(archive_root.stop)
+
     def _run(self, session: FakeSession, raw_root: Path, *, product: str = "REF",
-             target: int = 1, max_pages: int = 1, emit=None, save=None) -> dict:
-        cfg = SimpleNamespace(PRODUCT=product, ACCOUNT_NAME="Amazon.de", MAIN_URL="https://www.amazon.de/s?k=test")
+             target: int = 1, max_pages: int = 1, emit=None, save=None, sort="main",
+             input_html="", save_html=None) -> dict:
+        cfg = SimpleNamespace(PRODUCT=product, ACCOUNT_NAME="Amazon.de", MAIN_URL="https://www.amazon.de/s?k=test",
+                              BSR_URL="https://www.amazon.de/gp/bestsellers/test")
         logger = Mock()
         with (
             patch.object(listing, "ensure_dirs"),
@@ -73,7 +84,9 @@ class MainListingRetryTests(unittest.TestCase):
         ):
             return listing.run(
                 cfg,
-                sort="main",
+                sort=sort,
+                input_html=input_html,
+                save_html=save_html,
                 target=target,
                 max_pages=max_pages,
                 batch_id="a_test",
@@ -95,6 +108,12 @@ class MainListingRetryTests(unittest.TestCase):
         self.assertEqual(session.refetch_calls, 1)
         self.assertEqual(session.restart_calls, 0)
         self.assertEqual(manifest["pages"][0]["retry_attempts"][-1]["mode"], "same_session")
+        selected = Path(manifest["pages"][0]["raw_html"])
+        self.assertEqual(selected.parent, Path(manifest["raw_dir"]))
+        self.assertEqual(selected.parent.name, "REF")
+        self.assertEqual(selected.read_text(), "normal listing")
+        self.assertTrue(selected.name.endswith("_page_001_attempt_2.html"))
+        self.assertEqual(len(list(selected.parent.glob("*.html"))), 2)
 
     def test_tv_main_uses_the_same_homepage_warmup(self) -> None:
         session = FakeSession([
@@ -108,6 +127,9 @@ class MainListingRetryTests(unittest.TestCase):
         self.assertEqual(manifest["warmup"]["status"], 200)
         self.assertEqual(session.refetch_calls, 0)
         self.assertEqual(session.restart_calls, 0)
+        self.assertTrue(manifest["raw_saved"])
+        self.assertEqual(Path(manifest["raw_dir"]).name, "TV")
+        self.assertEqual(len(list(self.root.rglob("*.html"))), 1)
 
     def test_new_session_retry_runs_after_same_session_failure(self) -> None:
         session = FakeSession([
@@ -122,6 +144,9 @@ class MainListingRetryTests(unittest.TestCase):
         self.assertEqual(session.refetch_calls, 1)
         self.assertEqual(session.restart_calls, 1)
         self.assertEqual(session.warmup_calls, 2)
+        path = Path(manifest["pages"][0]["raw_html"])
+        self.assertTrue(path.name.endswith("_attempt_3.html"))
+        self.assertEqual(path.read_text(), "normal listing")
         self.assertEqual(manifest["pages"][0]["retry_attempts"][-1]["mode"], "new_session")
 
     def test_empty_normal_page_is_also_retried(self) -> None:
@@ -168,6 +193,50 @@ class MainListingRetryTests(unittest.TestCase):
         self.assertEqual([row["page_no"] for row in manifest["rows_data"]], [1, 2, 3])
         self.assertEqual(session.refetch_calls, 1)
         self.assertEqual(saved.call_args.args[0].name, "page_02_attempt_1_error.html")
+        self.assertEqual(manifest["raw_pages_saved"], 3)
+        self.assertTrue(all(Path(p["raw_html"]).read_text() == "normal listing" for p in manifest["pages"]))
+
+    def test_bsr_archive_tracks_selected_render_after_scrolling_and_refresh(self):
+        for retry_count in (1, 2):
+            with self.subTest(retry_count=retry_count):
+                session = FakeSession([_response(error=None, rows=[], size=100)])
+                session.driver.refresh = Mock()
+
+                def extract(driver, *args, **kwargs):
+                    refreshed = driver.refresh.called
+                    driver.page_source = "after refresh" if refreshed else "after scroll"
+                    return [{"item": str(i)} for i in range(retry_count if refreshed else 1)]
+
+                with patch.object(listing.selector_api, "extract_bsr_cards_siel", side_effect=extract), \
+                     patch.object(listing.time, "sleep"):
+                    result = self._run(session, self.root, sort="bsr", target=2)
+                path = Path(result["pages"][0]["raw_html"])
+                self.assertTrue(path.name.startswith("bsr_"))
+                self.assertEqual(path.read_text(), "after refresh" if retry_count == 2 else "after scroll")
+
+    def test_save_failure_does_not_block_recovery_or_claim_successful_archive(self):
+        session = FakeSession([
+            _response(error="amazon_technical_error", rows=[], size=2294),
+            _response(error=None, rows=[{"item": "OK"}], size=200),
+        ])
+        with patch.object(Path, "open", side_effect=PermissionError("read only")):
+            result = self._run(session, self.root, save=Mock(side_effect=OSError("full")))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["rows"], 1)
+        self.assertFalse(result["raw_saved"])
+        self.assertEqual(result["raw_pages_saved"], 0)
+        self.assertEqual(result["pages"][0]["raw_html"], "")
+
+    def test_file_replay_and_explicit_opt_out_do_not_write_or_prune(self):
+        source = self.root / "input.html"
+        source.write_text("<html></html>", encoding="utf-8")
+        with patch.object(listing, "ListingArchive") as archive:
+            replay = self._run(FakeSession([]), self.root, input_html=str(source))
+            live = self._run(FakeSession([_response(error=None, rows=[{"item": "OK"}], size=20)]),
+                             self.root, save_html=False)
+            archive.assert_not_called()
+        self.assertFalse(replay["raw_saved"])
+        self.assertFalse(live["raw_saved"])
 
     def test_later_page_can_recover_in_new_session(self) -> None:
         session = FakeSession([

@@ -14,6 +14,7 @@ from common import parsers, selectors as selector_api, siel_logging as siel_log
 from common.config import BSR_TARGET, DEFAULT_SLEEP, DEFAULT_TIMEOUT, LISTING_TARGET
 from common.http import add_query, save_text
 from common.io_util import category_output_root, category_reference_root, ensure_dirs, write_csv, write_json
+from common.listing_archive import ListingArchive
 
 
 class MainListingUnavailableError(RuntimeError):
@@ -124,12 +125,33 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
     main_failure_reason: str | None = None
     stop_reason = "page_limit_reached"
     warmup_summary: dict[str, Any] | None = None
+    # Keep the optional reference dumps separate from the rolling listing archive.
+    archive = ListingArchive(cfg.PRODUCT, sort, logger) if not input_html and save_html is not False else None
     save_html = _truthy(os.getenv("AMZN_SAVE_HTML")) if save_html is None else save_html
+
+    def save_reference(path, html):
+        try:
+            save_text(path, html)
+            return str(path)
+        except OSError as exc:
+            logger.warning("listing reference save failed for %s: %s", path, exc)
+            return ""
+
+    def save_bsr(page_no: int, attempt: int) -> str:
+        # BSR extraction can perform additional scrolling after session.fetch().
+        if not archive or not archive.folder:
+            return ""
+        try:
+            return archive.save(page_no, attempt, session.driver.page_source)
+        except WebDriverException as exc:
+            logger.warning("BSR HTML unavailable page=%d: %s", page_no, type(exc).__name__)
+            return ""
+
     inter_page_sleep = _env_float("AMZN_INTER_PAGE_SLEEP", 0.0)
     own_session = False
     logger.info(
-        "save_html=%s shared_session=%s inter_page_sleep=%s",
-        save_html, session is not None, inter_page_sleep,
+        "save_html=%s listing_archive=%s shared_session=%s inter_page_sleep=%s",
+        save_html, archive.folder if archive else None, session is not None, inter_page_sleep,
     )
 
     try:
@@ -172,8 +194,11 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                     scroll_max_scrolls=10 if sort == "bsr" else 8,
                     post_load_sleep=_env_float("AMZN_BSR_POST_GET_WAIT", 8.0) if sort == "bsr" else max(sleep, 3.0),
                 )
+                raw_html = ""
+                if archive and (sort == "main" or session.driver is None):
+                    raw_html = archive.save(page, 1, resp.get("text"))
                 if save_html:
-                    save_text(ref / f"page_{page:02d}.html", resp["text"])
+                    save_reference(ref / f"page_{page:02d}.html", resp["text"])
                 start_rank = len(rows) + 1
                 parsed = []
                 if session.driver is not None:
@@ -186,6 +211,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                             expected_count=expected_count,
                             logger=logger,
                         )
+                        raw_html = save_bsr(page, 1)
                     else:
                         parsed = selector_api.extract_cards(session.driver, selector_map, sort=sort, start_rank=start_rank)
                     if sort == "bsr":
@@ -201,6 +227,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                                     expected_count=expected_count,
                                     logger=logger,
                                 )
+                                raw_html = save_bsr(page, 2)
                                 logger.info("page=%d records=%d (after refresh primary-grid pass)", page, len(parsed))
                             except WebDriverException as exc:
                                 logger.warning("page=%d refresh failed: %s", page, exc)
@@ -219,8 +246,10 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                                     expected_count=expected_count,
                                     logger=logger,
                                 )
+                                retry_html = save_bsr(page, 2)
                                 if len(retry_parsed) > len(parsed):
                                     parsed = retry_parsed
+                                    raw_html = retry_html
                                 logger.info("page=%d records=%d (after refresh/retry primary-grid pass)", page, len(parsed))
                             except WebDriverException as exc:
                                 logger.warning("page=%d refresh retry failed: %s", page, exc)
@@ -229,7 +258,6 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                     failure_reason = _main_page_failure_reason(resp, parsed)
                     if failure_reason:
                         first_diagnostic = ref / f"page_{page:02d}_attempt_1_error.html"
-                        save_text(first_diagnostic, resp.get("text") or "")
                         retry_attempts.append({
                             "attempt": 1,
                             "mode": "initial",
@@ -238,7 +266,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                             "rows": len(parsed),
                             "error": resp.get("error"),
                             "reason": failure_reason,
-                            "diagnostic_html": str(first_diagnostic),
+                            "diagnostic_html": save_reference(first_diagnostic, resp.get("text") or ""),
                         })
                         logger.warning(
                             "page=%d main retry requested attempt=1/3 mode=initial reason=%s "
@@ -253,6 +281,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                             scroll_max_scrolls=8,
                             post_load_sleep=max(sleep, 3.0),
                         )
+                        raw_html = archive.save(page, 2, resp.get("text")) if archive else ""
                         parsed = (
                             selector_api.extract_cards(
                                 session.driver, selector_map, sort=sort, start_rank=start_rank,
@@ -272,8 +301,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
 
                         if failure_reason:
                             second_diagnostic = ref / f"page_{page:02d}_attempt_2_error.html"
-                            save_text(second_diagnostic, resp.get("text") or "")
-                            retry_attempts[-1]["diagnostic_html"] = str(second_diagnostic)
+                            retry_attempts[-1]["diagnostic_html"] = save_reference(second_diagnostic, resp.get("text") or "")
                             logger.warning(
                                 "page=%d main retry requested attempt=2/3 mode=same_session reason=%s "
                                 "status=%s records=%d bytes=%s",
@@ -287,6 +315,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                                 scroll_max_scrolls=8,
                                 post_load_sleep=max(sleep, 3.0),
                             )
+                            raw_html = archive.save(page, 3, resp.get("text")) if archive else ""
                             parsed = (
                                 selector_api.extract_cards(
                                     session.driver, selector_map, sort=sort, start_rank=start_rank,
@@ -311,8 +340,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                             })
                             if failure_reason:
                                 final_diagnostic = ref / f"page_{page:02d}_attempt_3_error.html"
-                                save_text(final_diagnostic, resp.get("text") or "")
-                                retry_attempts[-1]["diagnostic_html"] = str(final_diagnostic)
+                                retry_attempts[-1]["diagnostic_html"] = save_reference(final_diagnostic, resp.get("text") or "")
                                 logger.error(
                                     "page=%d main recovery exhausted reason=%s status=%s records=%d bytes=%s",
                                     page, failure_reason, resp.get("status"), len(parsed), resp.get("bytes"),
@@ -342,6 +370,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                     "status": resp["status"],
                     "bytes": resp["bytes"],
                     "parsed_rows": len(parsed),
+                    "raw_html": raw_html,
                     "error": resp["error"],
                     "retry_attempts": retry_attempts,
                 })
@@ -394,8 +423,9 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
         "target": target,
         "rows": len(rows),
         "output": str(path),
-        "raw_dir": str(ref) if save_html else "",
-        "raw_saved": save_html,
+        "raw_dir": str(archive.folder) if archive and archive.folder else "",
+        "raw_saved": bool(pages) and all(p.get("raw_html") for p in pages),
+        "raw_pages_saved": sum(bool(p.get("raw_html")) for p in pages),
         "pages": pages,
         "success": main_failure_reason is None,
         "failure_reason": main_failure_reason,
