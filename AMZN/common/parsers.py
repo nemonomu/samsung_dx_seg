@@ -712,7 +712,7 @@ def first_exact_by_key(facts: dict[str, str | None], *keys: str) -> str | None:
             return value
     return None
 
-def parse_review_html(html: str, *, limit: int = 20) -> dict[str, Any]:
+def parse_review_html(html: str, *, limit: int = 8) -> dict[str, Any]:
     soup = BeautifulSoup(html or "", "lxml")
     reviews = []
     selectors = (
@@ -729,7 +729,7 @@ def parse_review_html(html: str, *, limit: int = 20) -> dict[str, Any]:
                 break
         if text and text not in reviews:
             reviews.append(text)
-        if len(reviews) >= limit:
+        if len(reviews) >= min(limit, 8):
             break
     summary_node = soup.select_one("[data-hook='cr-insights-widget'] span, .reviewSummary")
     summary = clean_text(summary_node.get_text(" ")) if summary_node else None

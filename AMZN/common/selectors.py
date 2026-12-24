@@ -542,9 +542,9 @@ def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, produ
         if is_ref and field == "ref_refrigerator_type":
             continue
         if field in MULTI_FIELDS:
-            values = extract_multi(driver, selector, limit=20)
             if field == "detailed_review_content":
-                if not values:
+                values = extract_multi(driver, selector, limit=8)
+                if len(values) < 8:
                     try:
                         driver.execute_script(
                             "var e = document.getElementById('reviewsMedley');"
@@ -552,15 +552,16 @@ def extract_detail(driver, selectors: dict[str, dict[str, str | None]], *, produ
                         )
                     except WebDriverException:
                         pass
-                    time.sleep(3)
-                    scroll_to_bottom(driver, pause=0.7, max_scrolls=5)
-                    values = extract_multi(driver, selector, limit=20)
-                    if not values:
+                    for attempt in range(2):
                         time.sleep(3)
-                        values = extract_multi(driver, selector, limit=20)
-                formatted = siel_logging.format_review_content(values)
-                data[field] = formatted
+                        if attempt == 0:
+                            scroll_to_bottom(driver, pause=0.7, max_scrolls=5)
+                        values = max(values, extract_multi(driver, selector, limit=8), key=len)
+                        if len(values) >= 8:
+                            break
+                data[field] = siel_logging.format_review_content(values[:8])
             elif field == "retailer_sku_name_similar":
+                values = extract_multi(driver, selector, limit=20)
                 if str(product).lower() == "ref":
                     values = []
                     try:

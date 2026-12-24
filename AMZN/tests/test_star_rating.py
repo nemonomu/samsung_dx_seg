@@ -1,6 +1,7 @@
 """Offline Amazon.de PDP star rating tests."""
 import sys
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from lxml import html
@@ -43,6 +44,18 @@ class StarRatingTests(unittest.TestCase):
                 with self.subTest(product=product, expected=expected):
                     result = selectors.extract_detail(Driver(markup), current, product=product)
                     self.assertEqual(result.get('star_rating'), expected)
+
+    def test_partial_reviews_retry_and_keep_best_snapshot(self):
+        field = 'detailed_review_content'
+        driver = Driver('<div/>')
+        driver.execute_script = Mock()
+        with patch.object(selectors, 'scroll_to_bottom'), patch.object(selectors.time, 'sleep'), \
+             patch.object(selectors, 'extract_multi') as read:
+            for later, expected in (([], 1), (list('123456789'), 8)):
+                read.side_effect = [['Great tv'], [], later]
+                result = selectors.extract_detail(driver, {field: {'xpath': '//p'}})
+                self.assertEqual(len(result[field].split('|||')), expected)
+                self.assertEqual(read.call_args.kwargs['limit'], 8)
 
     def test_no_reviews_sentinel_is_preserved(self):
         current = {'star_rating': {'xpath': '//*[@data-hook="rating-out-of-text"]'},
