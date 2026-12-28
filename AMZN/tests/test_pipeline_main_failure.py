@@ -69,7 +69,7 @@ class PipelineMainFailureTests(unittest.TestCase):
         db_run.assert_not_called()
         session.close.assert_called_once()
 
-    def test_partial_main_runs_downstream_but_returns_failure_and_warns(self) -> None:
+    def test_partial_main_stops_downstream_and_reports_fatal_error(self) -> None:
         args = argparse.Namespace(
             only="all", limit=0, max_detail=None, start=1, max_pages=30,
             max_rank=300, bsr_max_rank=100, bsr_retries=2, bsr_min_rank=97,
@@ -102,8 +102,8 @@ class PipelineMainFailureTests(unittest.TestCase):
             patch.object(pipeline.siel_log, "log_record_event"),
             patch.object(pipeline.listing, "run", side_effect=partial_main),
             patch.object(pipeline, "_run_bsr_with_retries") as bsr_run,
-            patch.object(pipeline.targets, "run", return_value={"unique_targets": 117}),
-            patch.object(pipeline.detail, "run", return_value={"success": True, "rows": 117, "targets": 117}),
+            patch.object(pipeline.targets, "run") as targets_run,
+            patch.object(pipeline.detail, "run") as detail_run,
             patch.object(pipeline.full_output, "run", return_value={"output_rows": 117}) as full_run,
             patch.object(pipeline.merge_insert, "insert_jsonl", return_value={"rows_full": 117, "inserted_total": 117, "success": True}) as db_run,
             patch.object(pipeline.notify, "run", return_value={"severity": "warning", "sent": False}) as notify_run,
@@ -111,17 +111,19 @@ class PipelineMainFailureTests(unittest.TestCase):
             status = pipeline.run(cfg, args)
 
         self.assertEqual(status, 1)
-        bsr_run.assert_called_once()
-        full_run.assert_called_once()
-        db_run.assert_called_once()
+        bsr_run.assert_not_called()
+        targets_run.assert_not_called()
+        detail_run.assert_not_called()
+        full_run.assert_not_called()
+        db_run.assert_not_called()
         notify_run.assert_called_once()
-        self.assertFalse(any(row.get("_fatal") for row in records))
+        self.assertTrue(any(row.get("_fatal") for row in records))
         with (
             patch.object(Path, "exists", return_value=True),
             patch.object(email_report, "read_jsonl", return_value=records),
         ):
             body, severity = email_report.build_email_report_with_severity(cfg, "test.jsonl")
-        self.assertEqual(severity, "warning")
+        self.assertEqual(severity, "sos")
         self.assertIn("listing page failures: 1", body)
         self.assertIn("page=4", body)
         self.assertIn("remaining pages were not collected", body)

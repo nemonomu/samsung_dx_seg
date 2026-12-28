@@ -51,7 +51,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-rank", type=int, default=LISTING_TARGET)
     ap.add_argument("--bsr-max-rank", type=int, default=BSR_TARGET)
     ap.add_argument("--bsr-retries", type=int, default=2)
-    ap.add_argument("--bsr-min-rank", type=int, default=97)
+    ap.add_argument("--bsr-min-rank", type=int, help="Legacy option. BSR requires the full target.")
     ap.add_argument("--bsr-page-load-strategies", default="eager,none,eager")
     ap.add_argument("--max-pages", type=int, default=30)
     ap.add_argument("--max-detail", type=int, default=None)

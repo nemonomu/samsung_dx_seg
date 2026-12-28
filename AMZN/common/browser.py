@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import sys
 import time
 from typing import Any
 
 import undetected_chromedriver as uc
+from bs4 import BeautifulSoup
 from selenium.common.exceptions import NoSuchElementException, WebDriverException
 from selenium.webdriver.common.by import By
 
@@ -29,6 +31,41 @@ _AMAZON_TECHNICAL_ERROR_MARKERS = (
     "bitte schauen sie später wieder vorbei",
 )
 
+_SHOPPING_LABELS = {"de": "weiter shoppen", "en": "continue shopping"}
+_SHOPPING_PROMPTS = {
+    "de": "um mit dem einkauf fortzufahren",
+    "en": "click the button below to continue shopping",
+}
+
+
+def _shopping_language(source: str) -> str | None:
+    """Identify a standalone shopping prompt, ignoring navigation and scripts."""
+    # source is lowercased by the caller. Product pages can have shopping links in the header.
+    if any(marker in source for marker in (
+        'id="producttitle"', 'data-component-type="s-search-result"', 'id="griditemroot"',
+        "zg-grid-general-faceout",
+    )):
+        return None
+    if "weiter" not in source and "continue" not in source and "schaltfläche" not in source:
+        return None
+    if not re.search(r"weiter\s+shoppen|continue\s+shopping|einkauf\s+fortzufahren|click the button below", source):
+        return None
+    soup = BeautifulSoup(source, "lxml")
+    if soup.select_one('#producttitle, [data-component-type="s-search-result"], #griditemroot, .zg-grid-general-faceout'):
+        return None
+    text = " ".join(soup.get_text(" ", strip=True).split())
+    for language, prompt in _SHOPPING_PROMPTS.items():
+        if prompt in text:
+            return language
+    # Short prompts sometimes only contain the action itself.
+    if len(text) < 500:
+        for button in soup.select("button, input, a"):
+            label = " ".join((button.get("value") or button.get_text(" ", strip=True)).split())
+            for language, action in _SHOPPING_LABELS.items():
+                if label == action:
+                    return language
+    return None
+
 
 def classify_amazon_page(html: str | None, title: str | None = None) -> str | None:
     """Classify known Amazon error pages without relying on a synthetic HTTP status."""
@@ -41,12 +78,12 @@ def classify_amazon_page(html: str | None, title: str | None = None) -> str | No
         or "bm-verify" in source
         or "_sec/verify" in source
         or "request was throttled" in source
-        or "continue shopping" in source
-        or "click the button below to continue shopping" in source
     ):
         return "amazon_interstitial"
     if sum(marker in source for marker in _AMAZON_TECHNICAL_ERROR_MARKERS) >= 2:
         return "amazon_technical_error"
+    if _shopping_language(source):
+        return "amazon_interstitial"
     return None
 
 
@@ -232,15 +269,20 @@ class AmazonBrowserSession:
             blocked = classify_amazon_page(source, title) == "amazon_interstitial"
             if not blocked:
                 return True
-            clicked = self._click_if_present(
-                By.XPATH,
-                "//*[self::button or self::a or self::input][contains("
-                "translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),"
-                " 'continue shopping') or contains("
-                "translate(@value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),"
-                " 'continue shopping')]",
-                2.0,
-            )
+            language = _shopping_language(source)
+            clicked = False
+            if language:
+                label = _SHOPPING_LABELS[language]
+                siel_log.run_log(f"shopping prompt detected language={language} url={url}")
+                alphabet = "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'"
+                clicked = self._click_if_present(
+                    By.XPATH,
+                    "//*[self::button or self::a or self::input]["
+                    f"translate(normalize-space(.), {alphabet})='{label}' or "
+                    f"translate(normalize-space(@value), {alphabet})='{label}']",
+                    2.0,
+                )
+                siel_log.run_log(f"shopping prompt language={language} clicked={clicked}")
             if not clicked:
                 time.sleep(random.uniform(4.0, 7.0) if attempt else random.uniform(2.0, 4.0))
                 try:
@@ -249,6 +291,18 @@ class AmazonBrowserSession:
                     if url:
                         self.driver.get(url)
             time.sleep(random.uniform(2.0, 4.0))
+            # The final click can succeed even when this was the last permitted cycle.
+            try:
+                error = classify_amazon_page(self.driver.page_source, self.driver.title)
+            except WebDriverException:
+                return False
+            siel_log.run_log(
+                f"interstitial verification action={'click' if clicked else 'refresh'} "
+                f"cleared={error is None} error={error} url={url}",
+                "WARNING" if error else "INFO",
+            )
+            if error != "amazon_interstitial":
+                return error is None
         return False
 
     def scroll(self, *, ratio: float = 1.0, pause: float = 0.7, max_scrolls: int = 30) -> None:
@@ -279,13 +333,16 @@ class AmazonBrowserSession:
 
     def fetch(self, url: str, *, scroll_ratio: float = 1.0,
               scroll_pause: float | None = None, scroll_max_scrolls: int | None = None,
-              post_load_sleep: float | None = None) -> dict[str, Any]:
+              post_load_sleep: float | None = None, refresh: bool = False) -> dict[str, Any]:
         self.open()
         assert self.driver is not None
         started = time.perf_counter()
-        siel_log.run_log(f"fetch start url={url}")
+        siel_log.run_log(f"fetch start url={url} refresh={refresh}")
         try:
-            self.driver.get(url)
+            if refresh:
+                self.driver.refresh()
+            else:
+                self.driver.get(url)
             sleep_seconds = post_load_sleep if post_load_sleep is not None else max(self.sleep, 3.0)
             time.sleep(sleep_seconds)
             recovered = self.recover(url, cycles=1)

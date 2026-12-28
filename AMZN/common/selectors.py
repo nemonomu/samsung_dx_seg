@@ -329,8 +329,9 @@ def _js_bsr_records(driver) -> list[dict[str, Any]]:
               }
               return null;
             };
-            const gridRoot = document.querySelector('#zg, #zg-right-col, #zg-center-div, .p13n-gridRow') || document;
-            const cards = Array.from(gridRoot.querySelectorAll('#gridItemRoot, .zg-grid-general-faceout, [data-asin]:not([data-asin=""])'));
+            const cards = document.querySelectorAll(
+              '[id^="gridItemRoot"], .zg-grid-general-faceout, .p13n-gridRow [data-asin]:not([data-asin=""])'
+            );
             const asinFromHref = (href) => {
               const match = (href || '').match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
               return match ? match[1].toUpperCase() : null;

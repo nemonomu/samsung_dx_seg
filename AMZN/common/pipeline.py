@@ -10,12 +10,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from selenium.common.exceptions import WebDriverException
+
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from collection_receipt import collection_attempt
 
 from common import detail, full_output, listing, merge_insert, notify, siel_logging as siel_log, targets
 from common.config import BSR_TARGET, DEFAULT_SLEEP, LISTING_TARGET, run_meta
-from common.io_util import category_output_root, write_csv, write_json
+from common.io_util import category_output_root, write_json
 from common.jsonl import append_jsonl
 
 
@@ -29,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-rank", type=int, default=LISTING_TARGET)
     parser.add_argument("--bsr-max-rank", type=int, default=BSR_TARGET)
     parser.add_argument("--bsr-retries", type=int, default=int(os.getenv("AMZN_BSR_RETRIES", "2")))
-    parser.add_argument("--bsr-min-rank", type=int, default=int(os.getenv("AMZN_BSR_MIN_RANK", "97")))
+    parser.add_argument("--bsr-min-rank", type=int, help="Legacy option. BSR requires the full target.")
     parser.add_argument("--bsr-page-load-strategies", default=os.getenv("AMZN_BSR_PAGE_LOAD_STRATEGIES", "eager,none,eager"))
     parser.add_argument("--db-dry-run", action="store_true")
     parser.add_argument("--detail-sleep", type=float, default=DEFAULT_SLEEP)
@@ -45,15 +47,6 @@ def _steps(value: str) -> set[str]:
         return {"listing", "bsr", "targets", "detail", "full", "db", "notify"}
     aliases = {"main": "listing"}
     return {aliases.get(s.strip(), s.strip()) for s in value.split(",") if s.strip()}
-
-
-def _bsr_expected_count(stage_max: int) -> int:
-    return stage_max if stage_max and stage_max > 0 else BSR_TARGET
-
-
-def _bsr_required_count(args: argparse.Namespace, stage_max: int) -> int:
-    expected = _bsr_expected_count(stage_max)
-    return min(expected, max(1, args.bsr_min_rank))
 
 
 def _bsr_page_load_strategies(args: argparse.Namespace) -> list[str]:
@@ -92,94 +85,71 @@ def _emit_error(emit, *, stage: str, product: str, message: str, **extra: Any) -
     emit(rec)
 
 
-def _emit_warning(emit, *, stage: str, product: str, message: str, **extra: Any) -> None:
-    rec = {
-        "stage": stage,
-        "product": product,
-        "_warn": extra.pop("_warn", stage + " warning"),
-        "message": message,
-        "crawl_datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    rec.update(extra)
-    emit(rec)
-
-
 def _run_bsr_with_retries(cfg, args: argparse.Namespace, *, batch_id: str, emit) -> list[dict[str, Any]]:
-    stage_max = args.bsr_max_rank
+    expected = args.bsr_max_rank if args.bsr_max_rank > 0 else BSR_TARGET
     strategies = _bsr_page_load_strategies(args)
-    attempts = max(1, args.bsr_retries + 1, len(strategies))
-    required = _bsr_required_count(args, stage_max)
-    expected = _bsr_expected_count(stage_max)
-    best_rows: list[dict[str, Any]] = []
-    attempt_summaries = []
+    attempts = min(3, max(1, args.bsr_retries + 1))
+    if getattr(args, "bsr_min_rank", None) not in (None, expected):
+        siel_log.run_log(f"stage=bsr ignoring legacy --bsr-min-rank, full target required={expected}", "WARNING")
+    summaries = []
+    accepted = []
     for attempt in range(1, attempts + 1):
         strategy = strategies[(attempt - 1) % len(strategies)]
-        siel_log.run_log(
-            f"stage=bsr product={cfg.PRODUCT} isolated driver start "
-            f"attempt={attempt}/{attempts} required={required} expected={expected} "
-            f"page_load_strategy={strategy}"
-        )
-        print(
-            f"[bsr/{cfg.PRODUCT}] isolated attempt={attempt}/{attempts} required={required} expected={expected} pageLoadStrategy={strategy}",
-            file=sys.stderr,
-            flush=True,
-        )
-        manifest = listing.run(
-            cfg,
-            sort="bsr",
-            target=stage_max,
-            max_pages=args.max_pages,
-            batch_id=batch_id,
-            emit=None,
-            headless=args.headless,
-            page_load_strategy=strategy,
-        )
-        rows = manifest.get("rows_data", [])
-        attempt_summaries.append({"attempt": attempt, "strategy": strategy, "rows": len(rows)})
-        siel_log.run_log(
-            f"stage=bsr product={cfg.PRODUCT} isolated driver closed "
-            f"attempt={attempt}/{attempts} captured={len(rows)}"
-        )
-        if len(rows) > len(best_rows):
-            best_rows = rows
-        if len(rows) >= required:
+        context = f"stage=bsr product={cfg.PRODUCT} attempt={attempt}/{attempts}"
+        message = f"{context} isolated driver start expected={expected} page_load_strategy={strategy}"
+        siel_log.run_log(message)
+        print(message, file=sys.stderr, flush=True)
+        try:
+            manifest = listing.run(
+                cfg, sort="bsr", target=expected, max_pages=args.max_pages,
+                batch_id=batch_id, emit=None, headless=args.headless, page_load_strategy=strategy,
+            )
+        except WebDriverException as exc:
+            # Startup and driver failures outside fetch() also consume a browser attempt.
+            siel_log.run_log(f"{context} browser failed: {str(exc)[:240]}", "ERROR")
+            manifest = {"success": False, "failure_reason": type(exc).__name__, "rows_data": [], "pages": []}
+        rows = manifest["rows_data"]
+        pages = manifest["pages"]
+        page = pages[-1] if pages else {}
+        checks = page.get("retry_attempts", [])
+        check = checks[-1] if checks else {}
+        reason = manifest.get("failure_reason")
+        if not reason and (not manifest["success"] or len(rows) != expected):
+            reason = "incomplete_bsr"
+        summaries.append({
+            "attempt": attempt, "strategy": strategy, "rows": len(rows),
+            "failed_page": manifest.get("failed_page"), "reason": reason, "pages": pages,
+        })
+        siel_log.run_log(f"{context} isolated driver closed accepted_rows={len(rows)}")
+        if not reason:
+            accepted = rows
             break
-        siel_log.run_log(
-            f"stage=bsr product={cfg.PRODUCT} retry_needed "
-            f"attempt={attempt}/{attempts} captured={len(rows)} required={required} expected={expected}",
-            "WARNING",
+        failure = (
+            f"page={manifest.get('failed_page')} reason={reason} "
+            f"page_expected={check.get('expected')} page_collected={check.get('rows')} "
+            f"accepted_rows={len(rows)} target={expected}"
         )
-        time.sleep(min(10, 2 * attempt))
+        siel_log.run_log(f"{context} {failure}", "ERROR" if attempt == attempts else "WARNING")
+        if attempt < attempts:
+            time.sleep(min(10, 2 * attempt))
 
     out = category_output_root(cfg.PRODUCT)
-    write_csv(out / "amzn_listing_bsr.csv", best_rows)
-    retry_manifest = {
-        "run_type": "bsr_retry",
-        "product": cfg.PRODUCT,
-        "required": required,
-        "expected": expected,
-        "best_rows": len(best_rows),
-        "attempts": attempt_summaries,
-        "success": len(best_rows) >= required,
+    write_json(out / "step01_listing_bsr_retry_manifest.json", {
+        "run_type": "bsr_retry", "product": cfg.PRODUCT,
+        "required": expected, "expected": expected,
+        "best_rows": max(summary["rows"] for summary in summaries),
+        "attempts": summaries, "success": bool(accepted),
         "output": str(out / "amzn_listing_bsr.csv"),
-    }
-    write_json(out / "step01_listing_bsr_retry_manifest.json", retry_manifest)
-    for row in best_rows:
+    })
+    if not accepted:
+        message = f"BSR failed after {attempts} attempts: {failure}"
+        _emit_error(emit, stage="listing_error", product=cfg.PRODUCT, message=message,
+                    error_stage="bsr", page_no=manifest.get("failed_page"), source_url=page.get("url"),
+                    _error="listing page load failed", batch_id=batch_id)
+        raise RuntimeError(message)
+    for row in accepted:
         emit(row)
-    if len(best_rows) < required:
-        message = f"BSR target not met: captured={len(best_rows)} required={required} expected={expected}"
-        siel_log.run_log(f"stage=bsr product={cfg.PRODUCT} warning={message}; continuing detail/db", "WARNING")
-        _emit_warning(
-            emit,
-            stage="bsr_shortfall",
-            product=cfg.PRODUCT,
-            message=message,
-            _warn="bsr target not met",
-            captured=len(best_rows),
-            required=required,
-            expected=expected,
-        )
-    return best_rows
+    return accepted
 
 
 def run(cfg, args: argparse.Namespace | None = None) -> int:
@@ -272,16 +242,12 @@ def _run(cfg, args, meta, attempt):
                     headless=args.headless,
                     session=shared_session,
                 )
-                if main_manifest.get("success") is False:
-                    status = 1
-                    siel_log.run_log(
-                        f"stage=main product={cfg.PRODUCT} incomplete "
-                        f"page={main_manifest.get('failed_page')} "
-                        f"reason={main_manifest.get('failure_reason')}; continuing with collected products",
-                        "WARNING",
+                if main_manifest.get("success") is not True:
+                    raise listing.MainListingUnavailableError(
+                        f"main listing incomplete: page={main_manifest.get('failed_page')} "
+                        f"reason={main_manifest.get('failure_reason')} rows={main_manifest.get('rows')}"
                     )
-                else:
-                    siel_log.run_log(f"stage=main product={cfg.PRODUCT} done")
+                siel_log.run_log(f"stage=main product={cfg.PRODUCT} done")
             if "bsr" in steps:
                 close_shared_session("before_isolated_bsr")
                 siel_log.run_log(f"stage=bsr product={cfg.PRODUCT} start")
@@ -327,8 +293,7 @@ def _run(cfg, args, meta, attempt):
                     jsonl_path,
                     dry_run=args.db_dry_run,
                     expected_rows=expected_rows,
-                    **({"attempt": attempt} if attempt and attempt.root
-                       and main_manifest.get("success") is not False else {}),
+                    **({"attempt": attempt} if attempt and attempt.root else {}),
                 )
                 manifest["stage"] = "db_insert_summary"
                 manifest["run_log_path"] = str(run_log_path)

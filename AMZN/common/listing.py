@@ -6,6 +6,7 @@ import os
 import time
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 from selenium.common.exceptions import WebDriverException
@@ -18,7 +19,7 @@ from common.listing_archive import ListingArchive
 
 
 class MainListingUnavailableError(RuntimeError):
-    """Raised when the first main listing page cannot be recovered safely."""
+    """Raised when a main listing page cannot be recovered safely."""
 
 
 def page_url(cfg, sort: str, page: int) -> str:
@@ -83,6 +84,91 @@ def _main_last_page(resp: dict[str, Any], parsed: list[dict[str, Any]]) -> bool:
     return disabled_next is not None and enabled_next is None
 
 
+def _bsr_page_error(resp: dict, requested: str, page: int) -> str | None:
+    """Require the requested best-seller category, page and a rendered BSR grid."""
+    if resp.get("error") or resp.get("status") != 200:
+        return resp.get("error") or f"status_{resp.get('status')}"
+    expected = urlsplit(requested)
+    actual = urlsplit(resp["url"])
+    category = expected.path.split("/ref=")[0].rstrip("/")
+    if (actual.hostname != expected.hostname
+            or actual.path.split("/ref=")[0].rstrip("/") != category):
+        return "wrong_bsr_category"
+    if parse_qs(actual.query, keep_blank_values=True).get("pg", ["1"]) != [str(page)]:
+        return "wrong_bsr_page"
+    soup = BeautifulSoup(resp["text"], "lxml")
+    active = soup.select_one(".a-pagination .a-selected, .s-pagination-selected")
+    selected = active.get_text(strip=True) if active else ""
+    if selected.isdecimal() and int(selected) != page:
+        return "wrong_bsr_page"
+    if not soup.select_one('[id^="gridItemRoot"], .zg-grid-general-faceout, .p13n-gridRow, #zg-center-div, #zg-right-col'):
+        return "missing_bsr_grid"
+    return None
+
+
+def _collect_bsr_page(session, url: str, page: int, target: int, previous: list[dict],
+                      selectors: dict, logger, archive: ListingArchive | None):
+    """Allow one URL correction and one refresh before restarting the entire BSR run."""
+    offset = (page - 1) * 50
+    expected = min(50, target - offset)
+    prior_asins = {row["asin"] for row in previous}
+    options = dict(scroll_ratio=0.85, scroll_max_scrolls=10,
+                   post_load_sleep=_env_float("AMZN_BSR_POST_GET_WAIT", 8.0))
+    attempts = []
+    mode = "initial"
+    while True:
+        if mode == "reopen":
+            resp = session.refetch(url, **options)
+        elif mode == "refresh":
+            resp = session.fetch(url, refresh=True, **options)
+        else:
+            resp = session.fetch(url, **options)
+        reason = _bsr_page_error(resp, url, page)
+        parsed = []
+        if not reason:
+            parsed = selector_api.extract_bsr_cards_siel(
+                session.driver, selectors, start_rank=offset + 1, expected_count=expected, logger=logger,
+            )
+            # Capture the final DOM after lazy loading, including redirects during scrolling.
+            try:
+                html = session.driver.page_source
+                current_url = session.driver.current_url
+                if html != resp["text"] or current_url != resp["url"]:
+                    resp.update(url=current_url, text=html, bytes=len(html.encode("utf-8")))
+                    reason = _bsr_page_error(resp, url, page)
+            except WebDriverException as exc:
+                reason = f"bsr_browser_error:{type(exc).__name__}"
+        raw_html = archive.save(page, len(attempts) + 1, resp["text"]) if archive else ""
+        if not reason:
+            asins = {row.get("asin") for row in parsed}
+            if len(parsed) < expected:
+                reason = "insufficient_products"
+            elif len(parsed) > 50:
+                reason = "too_many_products"
+            elif not all(asins) or len(asins) != len(parsed) or prior_asins.intersection(asins):
+                reason = "duplicate_or_missing_asin"
+        attempts.append(dict(attempt=len(attempts) + 1, mode=mode, url=resp["url"], status=resp["status"],
+                             bytes=resp["bytes"], rows=len(parsed), expected=expected,
+                             reason=reason, raw_html=raw_html))
+        if not reason:
+            if mode != "initial":
+                logger.info("bsr page=%d recovered mode=%s records=%d", page, mode, len(parsed))
+            return resp, parsed[:expected], raw_html, attempts, None
+        action = "refresh" if reason in {
+            "insufficient_products", "too_many_products", "duplicate_or_missing_asin"
+        } else "reopen"
+        if any(previous_attempt["mode"] == action for previous_attempt in attempts):
+            action = "stop"
+        logger.warning(
+            "bsr page=%d mode=%s expected=%d collected=%d reason=%s loaded_url=%s next=%s",
+            page, mode, expected, len(parsed), reason, resp["url"], action,
+        )
+        if action == "stop":
+            resp["error"] = reason
+            return resp, [], raw_html, attempts, reason
+        mode = action
+
+
 def _normalize_listing_row(row: dict[str, Any]) -> dict[str, Any]:
     for key in list(row.keys()):
         if key in _LISTING_NORMALIZE_FIELDS:
@@ -122,7 +208,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
     rows: list[dict[str, Any]] = []
     pages = []
     fatal_main_reason: str | None = None
-    main_failure_reason: str | None = None
+    listing_failure: str | None = None
     stop_reason = "page_limit_reached"
     warmup_summary: dict[str, Any] | None = None
     # Keep the optional reference dumps separate from the rolling listing archive.
@@ -135,16 +221,6 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
             return str(path)
         except OSError as exc:
             logger.warning("listing reference save failed for %s: %s", path, exc)
-            return ""
-
-    def save_bsr(page_no: int, attempt: int) -> str:
-        # BSR extraction can perform additional scrolling after session.fetch().
-        if not archive or not archive.folder:
-            return ""
-        try:
-            return archive.save(page_no, attempt, session.driver.page_source)
-        except WebDriverException as exc:
-            logger.warning("BSR HTML unavailable page=%d: %s", page_no, type(exc).__name__)
             return ""
 
     inter_page_sleep = _env_float("AMZN_INTER_PAGE_SLEEP", 0.0)
@@ -188,73 +264,25 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
             for page in range(1, page_limit + 1):
                 url = page_url(cfg, sort, page)
                 logger.info("page=%d url=%s", page, url)
-                resp = session.fetch(
-                    url,
-                    scroll_ratio=0.85 if sort == "bsr" else 1.0,
-                    scroll_max_scrolls=10 if sort == "bsr" else 8,
-                    post_load_sleep=_env_float("AMZN_BSR_POST_GET_WAIT", 8.0) if sort == "bsr" else max(sleep, 3.0),
-                )
-                raw_html = ""
-                if archive and (sort == "main" or session.driver is None):
-                    raw_html = archive.save(page, 1, resp.get("text"))
-                if save_html:
-                    save_reference(ref / f"page_{page:02d}.html", resp["text"])
-                start_rank = len(rows) + 1
-                parsed = []
-                if session.driver is not None:
-                    if sort == "bsr":
-                        expected_count = min(50, max(target - start_rank + 1, 1))
-                        parsed = selector_api.extract_bsr_cards_siel(
-                            session.driver,
-                            selector_map,
-                            start_rank=start_rank,
-                            expected_count=expected_count,
-                            logger=logger,
-                        )
-                        raw_html = save_bsr(page, 1)
-                    else:
-                        parsed = selector_api.extract_cards(session.driver, selector_map, sort=sort, start_rank=start_rank)
-                    if sort == "bsr":
-                        if not parsed:
-                            logger.info("page=%d records=0 -> refresh", page)
-                            try:
-                                session.driver.refresh()
-                                time.sleep(3)
-                                parsed = selector_api.extract_bsr_cards_siel(
-                                    session.driver,
-                                    selector_map,
-                                    start_rank=start_rank,
-                                    expected_count=expected_count,
-                                    logger=logger,
-                                )
-                                raw_html = save_bsr(page, 2)
-                                logger.info("page=%d records=%d (after refresh primary-grid pass)", page, len(parsed))
-                            except WebDriverException as exc:
-                                logger.warning("page=%d refresh failed: %s", page, exc)
-                        elif len(parsed) < expected_count:
-                            logger.info(
-                                "page=%d records=%d<%d -> refresh/retry primary-grid pass",
-                                page, len(parsed), expected_count,
-                            )
-                            try:
-                                session.driver.refresh()
-                                time.sleep(3)
-                                retry_parsed = selector_api.extract_bsr_cards_siel(
-                                    session.driver,
-                                    selector_map,
-                                    start_rank=start_rank,
-                                    expected_count=expected_count,
-                                    logger=logger,
-                                )
-                                retry_html = save_bsr(page, 2)
-                                if len(retry_parsed) > len(parsed):
-                                    parsed = retry_parsed
-                                    raw_html = retry_html
-                                logger.info("page=%d records=%d (after refresh/retry primary-grid pass)", page, len(parsed))
-                            except WebDriverException as exc:
-                                logger.warning("page=%d refresh retry failed: %s", page, exc)
-                retry_attempts: list[dict[str, Any]] = []
-                if sort == "main":
+                if sort == "bsr":
+                    resp, parsed, raw_html, retry_attempts, listing_failure = _collect_bsr_page(
+                        session, url, page, target, rows, selector_map, logger, archive,
+                    )
+                    if save_html:
+                        save_reference(ref / f"page_{page:02d}.html", resp["text"])
+                else:
+                    resp = session.fetch(
+                        url, scroll_ratio=1.0, scroll_max_scrolls=8, post_load_sleep=max(sleep, 3.0),
+                    )
+                    raw_html = archive.save(page, 1, resp.get("text")) if archive else ""
+                    if save_html:
+                        save_reference(ref / f"page_{page:02d}.html", resp["text"])
+                    start_rank = len(rows) + 1
+                    parsed = (
+                        selector_api.extract_cards(session.driver, selector_map, sort=sort, start_rank=start_rank)
+                        if session.driver is not None else []
+                    )
+                    retry_attempts = []
                     failure_reason = _main_page_failure_reason(resp, parsed)
                     if failure_reason:
                         first_diagnostic = ref / f"page_{page:02d}_attempt_1_error.html"
@@ -345,7 +373,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                                     "page=%d main recovery exhausted reason=%s status=%s records=%d bytes=%s",
                                     page, failure_reason, resp.get("status"), len(parsed), resp.get("bytes"),
                                 )
-                                main_failure_reason = failure_reason
+                                listing_failure = failure_reason
                                 if not rows:
                                     fatal_main_reason = failure_reason
                                 parsed = []
@@ -376,7 +404,7 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
                 })
                 logger.info("page=%d status=%s records=%d total=%d bytes=%s error=%s", page, resp["status"], len(parsed), len(rows), resp["bytes"], resp["error"])
                 print(f"[listing/{cfg.PRODUCT}/{sort}] page={page} status={resp['status']} parsed={len(parsed)} total={len(rows)}", flush=True)
-                if main_failure_reason:
+                if listing_failure:
                     stop_reason = "page_failed"
                     break
                 if len(rows) >= target:
@@ -392,31 +420,32 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
             session.close()
 
     rows = rows[:target]
-    if sort == "main" and not input_html and stop_reason == "page_limit_reached":
-        main_failure_reason = "page_limit_reached"
-    if main_failure_reason and emit:
+    if not input_html and stop_reason == "page_limit_reached":
+        listing_failure = "page_limit_reached"
+    if listing_failure and emit:
         last_page = pages[-1] if pages else {}
         emit({
             "stage": "listing_error",
-            "error_stage": "main",
+            "error_stage": sort,
             "product": cfg.PRODUCT,
             "batch_id": batch_id,
             "page_no": last_page.get("page"),
             "source_url": last_page.get("url"),
             "_error": "listing page load failed",
             "message": (
-                f"main listing incomplete: page={last_page.get('page')} "
-                f"reason={main_failure_reason}; collected={len(rows)} target={target}; "
+                f"{sort} listing incomplete: page={last_page.get('page')} "
+                f"reason={listing_failure}; collected={len(rows)} target={target}; "
                 "remaining pages were not collected"
             ),
         })
-    for row in rows:
+    output_rows = [] if sort == "bsr" and listing_failure else rows
+    for row in output_rows:
         siel_log.warn_price_logic(logger, row)
         siel_log.log_record_summary(logger, row)
         if emit:
             emit(row)
     path = out / f"amzn_listing_{sort}.csv"
-    write_csv(path, rows)
+    write_csv(path, output_rows)
     manifest = {
         "run_type": f"listing_{sort}",
         "product": cfg.PRODUCT,
@@ -427,18 +456,18 @@ def run(cfg, *, sort: str = "main", target: int | None = None, max_pages: int = 
         "raw_saved": bool(pages) and all(p.get("raw_html") for p in pages),
         "raw_pages_saved": sum(bool(p.get("raw_html")) for p in pages),
         "pages": pages,
-        "success": main_failure_reason is None,
-        "failure_reason": main_failure_reason,
+        "success": listing_failure is None,
+        "failure_reason": listing_failure,
         "stop_reason": "input_html" if input_html else stop_reason,
-        "failed_page": pages[-1]["page"] if main_failure_reason and pages else None,
+        "failed_page": pages[-1]["page"] if listing_failure and pages else None,
         "warmup": warmup_summary,
         "selector_source": "db_xpath",
     }
     write_json(out / f"step01_listing_{sort}_manifest.json", manifest)
-    if main_failure_reason:
-        logger.warning(
+    if listing_failure:
+        logger.error(
             "=== incomplete: records=%d page=%s reason=%s batch_id=%s ===",
-            len(rows), manifest["failed_page"], main_failure_reason, batch_id,
+            len(rows), manifest["failed_page"], listing_failure, batch_id,
         )
     else:
         logger.info("=== done: records=%d batch_id=%s ===", len(rows), batch_id)
@@ -459,8 +488,8 @@ def main() -> int:
     parser.add_argument("--input-html", default="")
     args = parser.parse_args()
     from TV import config
-    run(config, sort=args.sort, target=args.target or None, max_pages=args.max_pages, input_html=args.input_html)
-    return 0
+    result = run(config, sort=args.sort, target=args.target or None, max_pages=args.max_pages, input_html=args.input_html)
+    return 0 if result["success"] else 1
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+from lxml import html as lxml_html
+
 
 def _load_browser_module():
     fake_uc = types.ModuleType("undetected_chromedriver")
@@ -56,6 +58,49 @@ def _session(fetch_result=None, fetch_error: Exception | None = None):
 
 
 class BrowserRefetchTests(unittest.TestCase):
+    def test_last_click_is_verified_in_both_languages_after_navigation_or_refresh(self):
+        for markup, refresh in (
+            ('<p>Klicke auf die Schaltfläche unten, um mit dem Einkauf fortzufahren</p>'
+             '<button><span>Weiter   SHOPPEN</span></button>', True),
+            ('<input type="submit" value="Continue Shopping">', False),
+            ('<a href="/">Weiter shoppen</a>', False),
+        ):
+            with self.subTest(markup=markup):
+                driver = Mock(title="Amazon.de", current_url=FetchDriver.current_url, page_source=markup)
+                button = Mock()
+                button.click.side_effect = lambda: setattr(driver, "page_source", '<div id="productTitle">OK</div>')
+                driver.find_elements.side_effect = lambda by, xpath: [
+                    button for _ in lxml_html.fromstring(markup).xpath(xpath)
+                ]
+                session = browser_module.AmazonBrowserSession.__new__(browser_module.AmazonBrowserSession)
+                session.driver = driver
+                session.open = Mock()
+                session.scroll = Mock()
+                with patch.object(browser_module.time, "sleep"), patch.object(browser_module.siel_log, "run_log"):
+                    result = session.fetch(driver.current_url, refresh=refresh, post_load_sleep=0)
+                self.assertEqual(result["status"], 200)
+                self.assertEqual(driver.refresh.call_count, int(refresh))
+                self.assertEqual(driver.get.call_count, int(not refresh))
+                button.click.assert_called_once()
+                self.assertIn("productTitle", result["text"])
+
+    def test_last_cycle_checks_the_new_page_instead_of_assuming_click_success(self):
+        session = _session()
+        prompt = '<button>Weiter shoppen</button>'
+        session.driver = Mock(title="Amazon.de", page_source=prompt)
+        session._click_if_present = Mock(return_value=True)
+        with patch.object(browser_module.time, "sleep"), patch.object(browser_module.siel_log, "run_log"):
+            self.assertFalse(session.recover(cycles=1))
+            session._click_if_present.side_effect = lambda *args: setattr(session.driver, "page_source", "<p>OK</p>") or True
+            self.assertTrue(session.recover(cycles=1))
+
+    def test_shopping_links_and_scripts_on_normal_pages_are_ignored(self):
+        for marker in ('<div id="productTitle"></div>', '<div id="gridItemRoot"></div>',
+                       '<div data-component-type="s-search-result"></div>'):
+            self.assertIsNone(browser_module.classify_amazon_page(
+                marker + '<a>Continue shopping</a><button>Weiter shoppen</button>'))
+        self.assertIsNone(browser_module.classify_amazon_page('<script>var msg="Weiter shoppen";</script>'))
+
     def test_fatal_browser_error_matches_dead_session_messages_only(self) -> None:
         for message in (
             "Message: tab crashed",

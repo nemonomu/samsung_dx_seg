@@ -199,20 +199,28 @@ class MainListingRetryTests(unittest.TestCase):
     def test_bsr_archive_tracks_selected_render_after_scrolling_and_refresh(self):
         for retry_count in (1, 2):
             with self.subTest(retry_count=retry_count):
-                session = FakeSession([_response(error=None, rows=[], size=100)])
-                session.driver.refresh = Mock()
+                url = "https://www.amazon.de/gp/bestsellers/test"
+                grid = '<div id="gridItemRoot"></div>'
+                session = FakeSession([({"url": url, "status": 200, "text": grid, "bytes": len(grid),
+                                         "error": None}, []) for _ in range(2)])
+                session.driver.current_url = url
+                session.fetch = Mock(wraps=session.fetch)
 
                 def extract(driver, *args, **kwargs):
-                    refreshed = driver.refresh.called
-                    driver.page_source = "after refresh" if refreshed else "after scroll"
-                    return [{"item": str(i)} for i in range(retry_count if refreshed else 1)]
+                    refreshed = session.fetch.call_args.kwargs.get("refresh")
+                    driver.page_source = grid + ("after refresh" if refreshed else "after scroll")
+                    return [{"asin": str(i)} for i in range(retry_count if refreshed else 1)]
 
                 with patch.object(listing.selector_api, "extract_bsr_cards_siel", side_effect=extract), \
                      patch.object(listing.time, "sleep"):
                     result = self._run(session, self.root, sort="bsr", target=2)
                 path = Path(result["pages"][0]["raw_html"])
                 self.assertTrue(path.name.startswith("bsr_"))
-                self.assertEqual(path.read_text(), "after refresh" if retry_count == 2 else "after scroll")
+                self.assertEqual(path.read_text(), grid + "after refresh")
+                self.assertEqual(result["success"], retry_count == 2)
+                self.assertEqual(result["rows"], 2 if retry_count == 2 else 0)
+                self.assertEqual(result["pages"][0]["bytes"], len(path.read_bytes()))
+                self.assertEqual(len(list(path.parent.glob(f"{path.name.split('_page_')[0]}_page_*.html"))), 2)
 
     def test_save_failure_does_not_block_recovery_or_claim_successful_archive(self):
         session = FakeSession([
